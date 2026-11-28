@@ -1,9 +1,12 @@
 package server
 
 import (
+	"log/slog"
 	"net/http"
 	"sync"
 	"time"
+
+	"streambox/internal/media"
 )
 
 const (
@@ -87,3 +90,13 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (w *countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// recordWatched adds item to the watch history and logs who watched it.
+func (s *Server) recordWatched(r *http.Request, item *media.Item) {
+	s.cfg.History.Record(item)
+	slog.Info("watched",
+		slog.String("path", item.Path),
+		slog.String("remote", remoteIP(r)),
+		slog.String("client", string(s.clients.identify(r))),
+		slog.String("user_agent", r.UserAgent()))
+}

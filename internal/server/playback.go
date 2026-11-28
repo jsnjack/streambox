@@ -70,6 +70,7 @@ func (s *Server) playbackItem(w http.ResponseWriter, r *http.Request, id string)
 		http.NotFound(w, r)
 		return nil, false
 	}
+	noteFile(r, item.Path)
 	return item, true
 }
 
@@ -155,7 +156,7 @@ func (s *Server) servePlaybackStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.cfg.History != nil {
-		s.cfg.History.Record(item)
+		s.recordWatched(r, item)
 	}
 	writePlayerJSON(w, r, struct {
 		Token    string  `json:"token"`
@@ -189,6 +190,7 @@ func (s *Server) servePlaybackFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "playback session expired", http.StatusGone)
 		return
 	}
+	noteFile(r, session.path)
 	session.mu.Lock()
 	err := session.err
 	session.mu.Unlock()

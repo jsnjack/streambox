@@ -128,6 +128,55 @@ Same effect as auto-regen but on demand. Open the web UI
 is stuck and you want to force the change immediately rather than waiting
 for the next library event.
 
+### Access log
+
+Streambox writes one `access` line for every HTTP request, so you can check
+who used the server and when. Streambox has no logins, so "who" is a device:
+its IP address, its User-Agent, and its client family when streambox
+recognises it (Samsung TVs show `client=samsung`). Give your TVs and tablets
+fixed addresses in your router so an address keeps naming the same device.
+
+```
+level=INFO msg=access remote=192.168.1.20 client=samsung method=GET uri=/files/1154… status=206 bytes=734003200 duration=41m12s file=Show.S03E07.mkv user_agent=samsung-agent/1.1
+```
+
+| Field | Meaning |
+|-------|---------|
+| `remote` | IP address of the device |
+| `client` | Recognised client family, or `unknown` |
+| `method`, `uri` | What the device asked for |
+| `status`, `bytes`, `duration` | The reply: HTTP status, body bytes sent, time taken |
+| `file` | The video a file, thumbnail, playback or web UI request concerned |
+| `user_agent` | The device's User-Agent header |
+
+The line is written when the reply finishes, so a long stream appears at its
+end. Three events are logged as their own lines, with the device that caused
+them:
+
+- `watched`: a device played enough of a file to add it to the watch history
+  (32 MiB, or half of a smaller file), or started it in the browser player.
+- `file deleted`: a file was deleted from the web UI.
+- `service restart requested`: someone pressed **Restart Service**.
+
+When streambox runs as a systemd service, these lines go to the journal with
+syslog priorities, so `-p warning` shows only warnings and errors, and the
+journal adds the timestamp. For the user service that the **Restart Service**
+button controls:
+
+```bash
+journalctl --user -u streambox -g 'msg=access' --since today  # every request today
+journalctl --user -u streambox -g 'msg=watched'               # who watched what
+journalctl --user -u streambox -g 'remote=192.168.1.20 '      # one device
+journalctl --user -u streambox -g 'file deleted|restart requested'
+journalctl --user -u streambox -p warning                     # problems only
+```
+
+How long the journal keeps lines depends on `journald.conf` (`SystemMaxUse`,
+`MaxRetentionSec`); keep it persistent (`/var/log/journal` exists) if you
+need an audit trail across reboots. Expect many lines: every thumbnail is a
+request, and browser playback that needs conversion fetches a segment every
+few seconds.
+
 ### Configuration
 Create a default config file with:
 ```bash
@@ -154,7 +203,8 @@ recent_days = 14
 # Set to 2 or more to work around LG TV folder caching (see above).
 recent_buckets = 1
 
-# Enable verbose debug logging (HTTP requests, SSDP activity).
+# Enable verbose debug logging (SSDP discovery, UPnP events, browser playback).
+# Every HTTP request is logged at INFO level regardless; see "Access log".
 debug = false
 ```
 

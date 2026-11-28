@@ -24,7 +24,8 @@ recent_days = 14
 # a fresh fetch and see newly-added files without restarting the server.
 # recent_buckets = 1
 
-# Enable verbose debug logging (HTTP requests, SSDP activity).
+# Enable verbose debug logging (SSDP discovery, UPnP events, browser playback).
+# Every HTTP request is logged at INFO level regardless; see "Access log".
 # Equivalent to passing --debug on the command line.
 debug = false
 

@@ -15,7 +15,8 @@ name = "StreamBox"
 # Set to 0 to disable the Recent folder.
 recent_days = 14
 
-# Enable verbose debug logging (HTTP requests, SSDP activity).
+# Enable verbose debug logging (SSDP discovery, UPnP events, browser playback).
+# Every HTTP request is logged at INFO level regardless; see "Access log".
 # Equivalent to passing --debug on the command line.
 debug = false
 

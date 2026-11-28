@@ -2,9 +2,11 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -28,45 +30,60 @@ const (
 	rootProbeWindow = 10 * time.Second
 )
 
-// logRequests logs every request at debug level. When trace logging is on, it
-// also logs request headers, SOAP bodies in both directions, and the reply
-// status, size and transfer encoding.
+// logRequests writes one INFO "access" line per request once its reply is
+// done: who asked (IP address, client family, User-Agent), what they asked
+// for, the file it concerned, and the outcome. When trace logging is on, it
+// also logs request headers, SOAP bodies in both directions, and the reply's
+// transfer encoding.
 func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		client := s.clients.identify(r)
-		slog.Debug("http",
-			slog.String("method", r.Method),
-			slog.String("path", r.URL.Path),
-			slog.String("remote", r.RemoteAddr),
-			slog.String("client", string(client)))
-		if !slog.Default().Enabled(ctx, loglevel.LevelTrace) {
-			next.ServeHTTP(w, r)
-			return
+		trace := slog.Default().Enabled(ctx, loglevel.LevelTrace)
+		soap := trace && r.Method == http.MethodPost
+		if trace {
+			var requestBody []byte
+			if soap {
+				requestBody = peekBody(r)
+			}
+			slog.Log(ctx, loglevel.LevelTrace, "http request",
+				slog.String("method", r.Method),
+				slog.String("uri", r.RequestURI),
+				slog.String("proto", r.Proto),
+				slog.String("host", r.Host),
+				slog.String("remote", r.RemoteAddr),
+				slog.String("client", string(client)),
+				slog.String("headers", formatHeaders(r.Header)),
+				slog.String("body", string(requestBody)))
 		}
 
-		soap := r.Method == http.MethodPost
-		var requestBody []byte
-		if soap {
-			requestBody = peekBody(r)
-		}
-		slog.Log(ctx, loglevel.LevelTrace, "http request",
-			slog.String("method", r.Method),
-			slog.String("uri", r.RequestURI),
-			slog.String("proto", r.Proto),
-			slog.String("host", r.Host),
-			slog.String("remote", r.RemoteAddr),
-			slog.String("client", string(client)),
-			slog.String("headers", formatHeaders(r.Header)),
-			slog.String("body", string(requestBody)))
-
+		note := &accessNote{}
+		r = r.WithContext(context.WithValue(ctx, accessNoteKey{}, note))
 		rec := &recordingWriter{ResponseWriter: w}
 		if soap {
 			rec.capture = &bytes.Buffer{}
 		}
 		start := time.Now()
 		next.ServeHTTP(rec, r)
+		elapsed := time.Since(start)
 
+		access := []slog.Attr{
+			slog.String("remote", remoteIP(r)),
+			slog.String("client", string(client)),
+			slog.String("method", r.Method),
+			slog.String("uri", r.RequestURI),
+			slog.Int("status", rec.statusCode()),
+			slog.Int64("bytes", rec.written),
+			slog.Duration("duration", elapsed.Round(time.Millisecond)),
+		}
+		if note.file != "" {
+			access = append(access, slog.String("file", note.file))
+		}
+		access = append(access, slog.String("user_agent", r.UserAgent()))
+		slog.LogAttrs(ctx, slog.LevelInfo, "access", access...)
+		if !trace {
+			return
+		}
 		replyBody := ""
 		if rec.capture != nil {
 			replyBody = rec.capture.String()
@@ -78,9 +95,26 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			slog.Int("status", rec.statusCode()),
 			slog.Int64("bytes", rec.written),
 			slog.Bool("chunked", rec.chunked(r)),
-			slog.Duration("duration", time.Since(start)),
+			slog.Duration("duration", elapsed),
 			slog.String("body", replyBody))
 	})
+}
+
+// accessNote carries what a handler learned about a request to the access
+// line that logRequests writes after the handler returns.
+type accessNote struct {
+	file string
+}
+
+type accessNoteKey struct{}
+
+// noteFile names the video a request concerns in its access line. File and
+// thumbnail URLs carry only an ID, which a reader of the log cannot map back
+// to a file once the library changes.
+func noteFile(r *http.Request, path string) {
+	if note, ok := r.Context().Value(accessNoteKey{}).(*accessNote); ok {
+		note.file = filepath.Base(path)
+	}
 }
 
 // peekBody reads up to traceBodyLimit bytes of the request body and puts them

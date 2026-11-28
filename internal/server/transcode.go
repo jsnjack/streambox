@@ -259,6 +259,7 @@ func (m *browserPlayback) inspect(ctx context.Context, path string) (playbackInf
 
 type playbackSession struct {
 	token  string
+	path   string // source video, named in access log lines
 	dir    string
 	start  float64
 	copy   bool
@@ -287,7 +288,7 @@ func (m *browserPlayback) start(ctx context.Context, path string, info playbackI
 		return nil, fmt.Errorf("create playback token: %w", err)
 	}
 	sessionCtx, cancel := context.WithCancel(context.Background())
-	session := &playbackSession{token: hex.EncodeToString(token[:]), start: start,
+	session := &playbackSession{token: hex.EncodeToString(token[:]), path: path, start: start,
 		copy: info.copyVideo() && !force, cancel: cancel, done: make(chan struct{}), ready: make(chan error, 1)}
 	if session.copy && start > 0 {
 		keyframe, err := m.keyframeStart(ctx, path, info, start)

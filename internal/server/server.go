@@ -617,6 +617,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	noteFile(r, item.Path)
 	f, err := os.Open(item.Path)
 	if err != nil {
 		http.NotFound(w, r)
@@ -645,7 +646,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 		client, size := remoteIP(r), info.Size()
 		w = &countingWriter{ResponseWriter: w, onWrite: func(n int) {
 			if s.watching.add(client, item.ID, size, int64(n), time.Now()) {
-				s.cfg.History.Record(item)
+				s.recordWatched(r, item)
 			}
 		}}
 	}
@@ -726,6 +727,7 @@ func (s *Server) serveWatch(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	noteFile(r, item.Path)
 	s.renderWatchPage(w, r, item)
 }
 
@@ -737,6 +739,9 @@ func (s *Server) refreshLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) restartService(w http.ResponseWriter, r *http.Request) {
+	// Log before restarting: the access line comes after the reply, and the
+	// restart may stop the process before then.
+	slog.Info("service restart requested", slog.String("remote", remoteIP(r)), slog.String("user_agent", r.UserAgent()))
 	if s.cfg.OnRestartService != nil {
 		go s.cfg.OnRestartService()
 	}
@@ -768,10 +773,13 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not a file", http.StatusBadRequest)
 		return
 	}
+	noteFile(r, item.Path)
 	if err := os.Remove(item.Path); err != nil {
+		slog.Warn("delete file failed", slog.String("path", item.Path), slog.String("remote", remoteIP(r)), slog.Any("err", err))
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	slog.Info("file deleted", slog.String("path", item.Path), slog.String("remote", remoteIP(r)), slog.String("user_agent", r.UserAgent()))
 	if s.cfg.History != nil {
 		s.cfg.History.Remove(id)
 	}
@@ -791,6 +799,9 @@ func (s *Server) discardFile(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.History != nil {
 		saved, _ = s.cfg.History.Get(id)
 		s.cfg.History.Remove(id)
+	}
+	if saved.Path != "" {
+		noteFile(r, saved.Path)
 	}
 	if saved.ID != "" {
 		s.undoMu.Lock()
@@ -816,6 +827,9 @@ func (s *Server) undiscardFile(w http.ResponseWriter, r *http.Request) {
 		delete(s.undoBuf, id)
 	}
 	s.undoMu.Unlock()
+	if ok {
+		noteFile(r, entry.item.Path)
+	}
 	if ok && time.Now().Before(entry.expiresAt) && s.cfg.History != nil {
 		s.cfg.History.Readd(entry.item)
 	}

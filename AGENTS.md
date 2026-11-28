@@ -26,7 +26,8 @@ cmd/
   logger.go                   slog setup; defines LevelTrace and initLogger.
                               Fan-out handler: stderr (INFO or DEBUG) and an
                               optional trace file at TRACE level, set
-                              independently by --debug and --trace.
+                              independently by --debug and --trace. Under
+                              systemd, stderr lines get journal priorities.
 internal/
   config/
     config.go                 TOML schema, defaults, loader. DefaultConfig is
@@ -55,9 +56,9 @@ internal/
                               thumbnail with a built-in 5×7 bitmap font.
     clients.go                Client family detection (Samsung by User-Agent),
                               remembered per IP for requests without one.
-    diagnostics.go            Request logging middleware (trace: headers,
-                              SOAP bodies, reply size and chunking) and the
-                              root-Browse loop warning.
+    diagnostics.go            Request logging middleware: INFO access line
+                              per request (trace adds headers, SOAP bodies,
+                              chunking) and the root-Browse loop warning.
     watched.go                Decides when a client has played enough of a
                               file to record it in the watch history.
     server.go                 UPnP device + service descriptors,
@@ -218,7 +219,16 @@ on every process start.
 - **Fan-out logging via `slog`.** A single multi-handler dispatches each
   record to stderr (INFO or DEBUG depending on `--debug`) and, if
   `--trace` is set, also to `/tmp/streambox.log` at TRACE level. Both
-  destinations are filtered independently.
+  destinations are filtered independently. When `JOURNAL_STREAM` matches
+  stderr's device and inode, stderr lines start with a syslog priority
+  (`<6>`) and drop `time=`, because the journal stamps them.
+- **Access log for auditing.** `logRequests` writes one INFO `access` line
+  per request after the reply: remote IP, client family, method, URI,
+  status, bytes, duration, User-Agent, and the video's file name. Handlers
+  name the file with `noteFile(r, path)`, because URLs carry only hashed
+  IDs. `watched`, `file deleted` and `service restart requested` are
+  separate INFO lines; the restart line is written before the restart
+  because the process may stop before its access line.
 
 ---
 

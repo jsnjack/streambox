@@ -176,6 +176,7 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	noteFile(r, item.Path)
 	info, err := os.Stat(item.Path)
 	if err != nil {
 		slog.Log(r.Context(), loglevel.LevelTrace, "stat thumbnail source", "path", item.Path, "err", err)
