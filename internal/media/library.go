@@ -42,6 +42,36 @@ var (
 	reEpCode = regexp.MustCompile(`(?i)S\d{2}E\d{2}`)
 )
 
+// Episode patterns for EpisodeCode: "S01E02" (also "s1e2", "S01 E02") and
+// "1x02". The second form needs separators on both sides and a two-digit
+// episode so resolutions ("1920x1080") and codecs ("5.1x264") never match.
+var (
+	reSeasonEpisode = regexp.MustCompile(`(?i)s(\d{1,2})[ ._-]?e(\d{1,3})`)
+	reCrossEpisode  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(\d{1,2})x(\d{2})(?:[^a-z0-9]|$)`)
+)
+
+// EpisodeCode returns the normalised "S01E02" code of a TV episode file name,
+// or "" when the name has no season and episode. Multi-episode files return
+// their first episode.
+func EpisodeCode(name string) string {
+	match := reSeasonEpisode.FindStringSubmatch(name)
+	if match == nil {
+		match = reCrossEpisode.FindStringSubmatch(name)
+	}
+	if match == nil {
+		return ""
+	}
+	season, err := strconv.Atoi(match[1])
+	if err != nil {
+		return ""
+	}
+	episode, err := strconv.Atoi(match[2])
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("S%02dE%02d", season, episode)
+}
+
 // cleanTitle converts a raw filename stem into a human-readable title.
 // Logic mirrors rygel-titlefix/cmd/utils.go processFilename():
 //   - if a year is found, take everything before it as the title

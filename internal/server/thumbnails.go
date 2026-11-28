@@ -25,6 +25,9 @@ const (
 	thumbnailRetry    = time.Minute
 	thumbnailSize     = 160 // JPEG_TN permits at most 160 pixels on either axis.
 	thumbnailFeatures = "DLNA.ORG_PN=JPEG_TN;DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=00F00000000000000000000000000000"
+	// thumbnailVersion is part of the ETag. Bump it when the image content
+	// changes so browsers that revalidate a cached thumbnail fetch the new one.
+	thumbnailVersion = 2
 )
 
 type thumbnailEntry struct {
@@ -55,7 +58,11 @@ func newThumbnailCache() *thumbnailCache {
 		entries: make(map[string]*list.Element),
 		gate:    make(chan struct{}, 1),
 		generate: func(ctx context.Context, path string) ([]byte, error) {
-			return extractThumbnail(ctx, ffmpeg, path)
+			data, err := extractThumbnail(ctx, ffmpeg, path)
+			if err != nil {
+				return nil, err
+			}
+			return labelThumbnail(data, media.EpisodeCode(filepath.Base(path)))
 		},
 	}
 }
@@ -187,7 +194,7 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d-%d"`, item.ID, info.Size(), info.ModTime().UnixNano()))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d-%d-v%d"`, item.ID, info.Size(), info.ModTime().UnixNano(), thumbnailVersion))
 	w.Header().Set("transferMode.dlna.org", "Interactive")
 	w.Header().Set("contentFeatures.dlna.org", thumbnailFeatures)
 	http.ServeContent(w, r, "thumbnail.jpg", info.ModTime(), bytes.NewReader(data))

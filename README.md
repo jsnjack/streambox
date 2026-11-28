@@ -84,7 +84,10 @@ Install [FFmpeg](https://ffmpeg.org/download.html) on the server and ensure
 in the web UI and advertises them to DLNA clients that display album art.
 
 Thumbnails are generated when requested, using a frame five seconds into the
-video (or the first frame for short clips). Generation runs one video at a time
+video (or the first frame for short clips). TV episodes get their season and
+episode, such as `S03E07`, in the top-left corner so you can tell episodes
+apart at a glance. Streambox reads the code from the file name and recognises
+`S03E07`, `s3e7`, `S03 E07` and `3x07`. Generation runs one video at a time
 with a 20-second timeout. Up to 256 thumbnails are cached in memory; replacing
 or modifying a video invalidates its cached frame. No images are written into
 your media directory, and thumbnail requests do not record watch history.

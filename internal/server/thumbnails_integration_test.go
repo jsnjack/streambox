@@ -50,6 +50,32 @@ func TestExtractThumbnail(t *testing.T) {
 			}
 		})
 	}
+	t.Run("episode file gets a badge", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "Show.S01E02.mp4")
+		ctx, cancel := context.WithTimeout(context.Background(), thumbnailTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
+			"-f", "lavfi", "-i", "color=c=gray:size=320x180:rate=10",
+			"-t", "1", "-threads", "1", "-c:v", "mpeg4", path)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("create test video: %v: %s", err, output)
+		}
+		cache := newThumbnailCache()
+		if cache == nil {
+			t.Fatal("thumbnail cache disabled")
+		}
+		data, err := cache.generate(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame, err := jpeg.Decode(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("decode frame: %v", err)
+		}
+		if brightPixels(frame) == 0 {
+			t.Error("episode thumbnail has no badge")
+		}
+	})
 	for _, name := range []string{"corrupt video", "missing video", "cancelled generation"} {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "invalid.mp4")

@@ -51,6 +51,8 @@ internal/
                               with Apache 2.0 license and provenance.
     thumbnails.go             On-demand FFmpeg frame extraction, bounded
                               in-memory LRU cache, JPEG_TN HTTP endpoint.
+    thumbnail_label.go        Draws the SxxEyy episode badge onto a
+                              thumbnail with a built-in 5×7 bitmap font.
     clients.go                Client family detection (Samsung by User-Agent),
                               remembered per IP for requests without one.
     diagnostics.go            Request logging middleware (trace: headers,
@@ -176,9 +178,14 @@ on every process start.
 
 - **On-demand thumbnails.** If FFmpeg is on PATH, `/thumbnails/<id>` extracts
   a frame at five seconds (falling back to the start for short clips) as a
-  JPEG_TN image bounded to 160×160. The web UI loads images lazily and DIDL
-  advertises `upnp:albumArtURI`. One FFmpeg process runs at a time with a 20 s
-  timeout including queueing. A 256-entry in-memory LRU is keyed by path, size,
+  JPEG_TN image bounded to 160×160. If the file name holds an episode code
+  (`media.EpisodeCode`: `S01E02`, `s1e2`, `1x02`), a badge with the normalised
+  code is drawn in the top-left corner in Go with a built-in bitmap font, so
+  it needs neither FFmpeg's drawtext filter nor server fonts. The ETag carries
+  `thumbnailVersion`; bump it when the image content changes so browsers drop
+  stale copies. The web UI loads images lazily and DIDL advertises
+  `upnp:albumArtURI`. One FFmpeg process runs at a time with a 20 s timeout
+  including queueing. A 256-entry in-memory LRU is keyed by path, size,
   and modification time; failures are cached for one minute. No persistent
   cache files or watch history entries are created. Missing FFmpeg disables
   thumbnails without affecting browsing or playback.
