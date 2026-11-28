@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"streambox/internal/loglevel"
 	"streambox/internal/media"
@@ -155,8 +156,12 @@ func (s *Server) servePlaybackStart(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.activity.addConversion(r, s.clients.identify(r), item.Path, session)
 	if s.cfg.History != nil {
-		s.recordWatched(r, item)
+		s.cfg.History.Record(item)
+		if s.watching.first(remoteIP(r), item.ID, time.Now()) {
+			s.audit(r, activityWatched, item.Path)
+		}
 	}
 	writePlayerJSON(w, r, struct {
 		Token    string  `json:"token"`
@@ -191,6 +196,7 @@ func (s *Server) servePlaybackFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	noteFile(r, session.path)
+	noteSession(r, session)
 	session.mu.Lock()
 	err := session.err
 	session.mu.Unlock()

@@ -118,3 +118,61 @@ func TestServeFileWatchHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchTrackerFirst(t *testing.T) {
+	start := time.Unix(1_700_000_000, 0)
+	tests := []struct {
+		name  string
+		calls []struct {
+			client string
+			after  time.Duration
+		}
+		want []bool
+	}{
+		{
+			name: "seeks in one viewing count once",
+			calls: []struct {
+				client string
+				after  time.Duration
+			}{{"192.0.2.1", 0}, {"192.0.2.1", time.Minute}, {"192.0.2.1", time.Minute}},
+			want: []bool{true, false, false},
+		},
+		{
+			name: "each device counts",
+			calls: []struct {
+				client string
+				after  time.Duration
+			}{{"192.0.2.1", 0}, {"192.0.2.2", 0}},
+			want: []bool{true, true},
+		},
+		{
+			name: "a new viewing after the window counts again",
+			calls: []struct {
+				client string
+				after  time.Duration
+			}{{"192.0.2.1", 0}, {"192.0.2.1", watchWindow + time.Second}},
+			want: []bool{true, true},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var tracker watchTracker
+			now := start
+			for i, call := range test.calls {
+				now = now.Add(call.after)
+				if got := tracker.first(call.client, "item", now); got != test.want[i] {
+					t.Errorf("call %d: first = %v, want %v", i, got, test.want[i])
+				}
+			}
+		})
+	}
+	t.Run("file already watched over DLNA does not count again", func(t *testing.T) {
+		var tracker watchTracker
+		if !tracker.add("192.0.2.1", "item", 10, 10, start) {
+			t.Fatal("add did not record the file")
+		}
+		if tracker.first("192.0.2.1", "item", start.Add(time.Minute)) {
+			t.Error("browser start counted a file the device already watched")
+		}
+	})
+}

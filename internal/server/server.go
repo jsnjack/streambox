@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -76,6 +77,7 @@ type Server struct {
 	clients    clientRegistry
 	rootProbes rootProbes
 	watching   watchTracker
+	activity   activityLog
 
 	// Auto-regen state. A library change marks regenPending=true; the next
 	// gate evaluation (BumpUpdateID or the background ticker) fires
@@ -125,7 +127,12 @@ func New(cfg Config) *Server {
 		mux:           http.NewServeMux(),
 		historicUUIDs: make(map[string]struct{}),
 		thumbnails:    newThumbnailCache(),
-		playback:      newBrowserPlayback(),
+		activity: activityLog{
+			started:    time.Now(),
+			lookupAddr: net.DefaultResolver.LookupAddr,
+			arpPath:    "/proc/net/arp",
+		},
+		playback: newBrowserPlayback(),
 	}
 	s.mux.HandleFunc("/device.xml", s.deviceDesc)
 	s.mux.HandleFunc("/contentdirectory.xml", s.contentDirSCPD)
@@ -149,6 +156,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("/ui/refresh", s.refreshLibrary)
 	s.mux.HandleFunc("/ui/restart", s.restartService)
 	s.mux.HandleFunc("/ui/regen-uuid", s.regenUUID)
+	s.mux.HandleFunc("/ui/activity", s.serveActivity)
 	go s.regenCheckLoop()
 	return s
 }
@@ -642,11 +650,15 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 			"filename": filepath.Base(item.Path),
 		}))
 	}
+	if download && r.Method == http.MethodGet {
+		s.audit(r, activityDownloaded, item.Path)
+	}
 	if s.cfg.History != nil && !download {
 		client, size := remoteIP(r), info.Size()
 		w = &countingWriter{ResponseWriter: w, onWrite: func(n int) {
 			if s.watching.add(client, item.ID, size, int64(n), time.Now()) {
-				s.recordWatched(r, item)
+				s.cfg.History.Record(item)
+				s.audit(r, activityWatched, item.Path)
 			}
 		}}
 	}
@@ -741,7 +753,7 @@ func (s *Server) refreshLibrary(w http.ResponseWriter, r *http.Request) {
 func (s *Server) restartService(w http.ResponseWriter, r *http.Request) {
 	// Log before restarting: the access line comes after the reply, and the
 	// restart may stop the process before then.
-	slog.Info("service restart requested", slog.String("remote", remoteIP(r)), slog.String("user_agent", r.UserAgent()))
+	s.audit(r, activityRestart, "")
 	if s.cfg.OnRestartService != nil {
 		go s.cfg.OnRestartService()
 	}
@@ -779,7 +791,7 @@ func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	slog.Info("file deleted", slog.String("path", item.Path), slog.String("remote", remoteIP(r)), slog.String("user_agent", r.UserAgent()))
+	s.audit(r, activityDeleted, item.Path)
 	if s.cfg.History != nil {
 		s.cfg.History.Remove(id)
 	}
@@ -921,6 +933,7 @@ const uiHeader = `<!DOCTYPE html><html><head><meta charset="utf-8">
 <div id="toast"><span id="toast-msg"></span><a class="undo" id="toast-undo" href="#">Undo</a><a class="close-t" id="toast-close" href="#">&#x2715;</a></div>
 <div class="topbar">
 <input id="q" type="search" placeholder="Filter&#x2026; (press / to focus)" autocomplete="off" oninput="filter(this.value)">
+<a class="btn btn-advanced" href="/ui/activity">Activity</a>
 <button class="btn btn-advanced" id="adv-btn" onclick="toggleAdvanced()" type="button">&#x2699; Advanced &#x25be;</button>
 </div>
 <div class="advanced-panel" id="adv-panel">

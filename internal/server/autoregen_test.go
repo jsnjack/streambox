@@ -15,7 +15,11 @@ func newTestServer(t *testing.T, cfg Config) *Server {
 	if cfg.UUID == "" {
 		cfg.UUID = "initial-uuid"
 	}
-	return New(cfg)
+	s := New(cfg)
+	// Tests must not depend on the network or on this host's neighbours.
+	s.activity.lookupAddr = nil
+	s.activity.arpPath = ""
+	return s
 }
 
 func TestMarkRegenPending_IsIdempotent(t *testing.T) {

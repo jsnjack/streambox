@@ -157,6 +157,12 @@ func TestAccessLog(t *testing.T) {
 				"msg=watched path=", "A Movie.mp4", "remote=192.0.2.1"},
 		},
 		{
+			name:        "download logs who downloaded which file",
+			target:      func(item *media.Item) string { return "/files/" + item.ID + "?download=1" },
+			wantLogged:  []string{`msg="file downloaded" path=`, "A Movie.mp4", "user_agent=TestTV/1.0", `file="A Movie.mp4"`},
+			wantMissing: []string{"msg=watched"},
+		},
+		{
 			name:        "thumbnail request names the file",
 			target:      func(item *media.Item) string { return "/thumbnails/" + item.ID },
 			wantLogged:  []string{"msg=access", `file="A Movie.mp4"`},
@@ -177,7 +183,7 @@ func TestAccessLog(t *testing.T) {
 		{
 			name:        "restart is logged before it runs",
 			target:      func(*media.Item) string { return "/ui/restart" },
-			wantLogged:  []string{`msg="service restart requested" remote=192.0.2.1 user_agent=TestTV/1.0`, "uri=/ui/restart", "status=200"},
+			wantLogged:  []string{`msg="service restart requested" remote=192.0.2.1 client=unknown user_agent=TestTV/1.0`, "uri=/ui/restart", "status=200"},
 			wantRestart: true,
 		},
 	}
@@ -237,4 +243,26 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+func TestAccessLogCPU(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	s := newTestServer(t, Config{})
+	handler := s.logRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		note := requestNote(r)
+		note.mu.Lock()
+		note.cpu = 1500 * time.Millisecond // as if FFmpeg made a thumbnail
+		note.mu.Unlock()
+	}))
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/thumbnails/x", nil))
+	if !strings.Contains(logs.String(), "cpu=1.5s") {
+		t.Errorf("access line lacks the CPU time:\n%s", logs.String())
+	}
+	if got := s.activity.devices["192.0.2.1"].cpu; got != 1500*time.Millisecond {
+		t.Errorf("device CPU = %v, want 1.5s", got)
+	}
 }

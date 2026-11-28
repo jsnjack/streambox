@@ -1,12 +1,9 @@
 package server
 
 import (
-	"log/slog"
 	"net/http"
 	"sync"
 	"time"
-
-	"streambox/internal/media"
 )
 
 const (
@@ -41,6 +38,33 @@ type watchCount struct {
 func (t *watchTracker) add(client, itemID string, size, n int64, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	count := t.count(client, itemID, now)
+	count.bytes += n
+	if count.recorded || count.bytes < watchedAfter(size) {
+		return false
+	}
+	count.recorded = true
+	return true
+}
+
+// first marks a file as watched by a client that started it in the browser
+// player, and reports whether this is the first time within watchWindow.
+// Every seek starts a new browser session; only the first one counts.
+func (t *watchTracker) first(client, itemID string, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	count := t.count(client, itemID, now)
+	if count.recorded {
+		return false
+	}
+	count.recorded = true
+	return true
+}
+
+// count returns the live count for a client and file, starting a new one
+// when the previous one has been idle for longer than watchWindow. The
+// caller holds t.mu.
+func (t *watchTracker) count(client, itemID string, now time.Time) *watchCount {
 	key := watchKey{client: client, itemID: itemID}
 	count := t.counts[key]
 	if count == nil || now.Sub(count.last) > watchWindow {
@@ -51,13 +75,8 @@ func (t *watchTracker) add(client, itemID string, size, n int64, now time.Time) 
 		count = &watchCount{}
 		t.counts[key] = count
 	}
-	count.bytes += n
 	count.last = now
-	if count.recorded || count.bytes < watchedAfter(size) {
-		return false
-	}
-	count.recorded = true
-	return true
+	return count
 }
 
 // purge drops counts that have been idle for longer than watchWindow.
@@ -90,13 +109,3 @@ func (w *countingWriter) Write(p []byte) (int, error) {
 
 // Unwrap lets http.ResponseController reach the underlying writer.
 func (w *countingWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// recordWatched adds item to the watch history and logs who watched it.
-func (s *Server) recordWatched(r *http.Request, item *media.Item) {
-	s.cfg.History.Record(item)
-	slog.Info("watched",
-		slog.String("path", item.Path),
-		slog.String("remote", remoteIP(r)),
-		slog.String("client", string(s.clients.identify(r))),
-		slog.String("user_agent", r.UserAgent()))
-}

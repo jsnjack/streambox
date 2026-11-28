@@ -61,6 +61,12 @@ internal/
                               chunking) and the root-Browse loop warning.
     watched.go                Decides when a client has played enough of a
                               file to record it in the watch history.
+    activity.go               Audit events (watched, downloaded, deleted,
+                              restart) to the journal and an in-memory log;
+                              per-device traffic, CPU, hostname and MAC;
+                              live streams; conversions; /ui/activity page.
+    usage.go                  CPU time of helper processes (ProcessState,
+                              /proc/<pid>/stat) and of streambox (getrusage).
     server.go                 UPnP device + service descriptors,
                               ContentDirectory SOAP, file serving,
                               event subscriptions, web UI templates,
@@ -226,9 +232,22 @@ on every process start.
   per request after the reply: remote IP, client family, method, URI,
   status, bytes, duration, User-Agent, and the video's file name. Handlers
   name the file with `noteFile(r, path)`, because URLs carry only hashed
-  IDs. `watched`, `file deleted` and `service restart requested` are
-  separate INFO lines; the restart line is written before the restart
-  because the process may stop before its access line.
+  IDs. `Server.audit` writes `watched`, `file downloaded`, `file deleted`
+  and `service restart requested` as separate INFO lines and adds them to
+  the Activity page; the restart line is written before the restart because
+  the process may stop before its access line.
+- **Activity page in memory only.** `/ui/activity` lists the last 1000
+  audit events, 100 browser conversions and up to 256 devices (least
+  recently seen forgotten first). Nothing is persisted, matching "no
+  persistent state files"; the journal is the long-term record. Device
+  names come from the User-Agent; the per-IP client family is used only
+  when the header is missing. Hostnames come from a background reverse DNS
+  lookup (once per device per hour) and MACs from `/proc/net/arp`;
+  `newTestServer` disables both. CPU time: `addRequestCPU` credits FFmpeg
+  and ffprobe runs to the request (thumbnails, probes) and so to its
+  device; conversion sessions track their own FFmpeg CPU, live from `/proc`
+  while running. The FFmpeg total adds running conversions to
+  `RUSAGE_CHILDREN`, which counts a process only once it is waited for.
 
 ---
 

@@ -147,16 +147,43 @@ level=INFO msg=access remote=192.168.1.20 client=samsung method=GET uri=/files/1
 | `method`, `uri` | What the device asked for |
 | `status`, `bytes`, `duration` | The reply: HTTP status, body bytes sent, time taken |
 | `file` | The video a file, thumbnail, playback or web UI request concerned |
+| `cpu` | CPU time of FFmpeg or ffprobe run for the request, such as making a thumbnail (only when any ran) |
 | `user_agent` | The device's User-Agent header |
 
 The line is written when the reply finishes, so a long stream appears at its
-end. Three events are logged as their own lines, with the device that caused
+end. Four events are logged as their own lines, with the device that caused
 them:
 
 - `watched`: a device played enough of a file to add it to the watch history
   (32 MiB, or half of a smaller file), or started it in the browser player.
+  It is logged once per device and file within 10 minutes, so seeking does
+  not repeat it.
+- `file downloaded`: a device started downloading a file from the web UI.
 - `file deleted`: a file was deleted from the web UI.
 - `service restart requested`: someone pressed **Restart Service**.
+
+The **Activity** button in the web UI shows what happened since streambox
+started:
+
+- **Totals**: data sent to devices and how much of it was video, browser
+  conversions, and CPU time used by FFmpeg and by streambox itself.
+- **Streaming now**: files being sent and browser conversions running, with
+  data sent and average rate. The page refreshes every 10 seconds while
+  anything streams.
+- **Devices**: every device that sent a request, named from its User-Agent,
+  with its hostname (reverse DNS), MAC address (Linux, local network only),
+  requests, data sent and the CPU time spent for it, which counts the
+  thumbnails, probes and conversions it caused.
+- **Browser conversions**: the source format, whether the video was copied
+  or encoded to H.264 on the GPU (VA-API) or the CPU, what happened to the
+  audio, and FFmpeg's CPU time. TVs play the original file over DLNA, so
+  they cause no conversion.
+- **Events**: the same events as the journal, with each file's format and
+  how much of it was sent.
+
+Select a device to see only its streams, conversions and events. The page
+keeps the last 1000 events and 100 conversions in memory and starts empty
+when streambox restarts; the journal keeps the full history.
 
 When streambox runs as a systemd service, these lines go to the journal with
 syslog priorities, so `-p warning` shows only warnings and errors, and the
@@ -167,7 +194,7 @@ button controls:
 journalctl --user -u streambox -g 'msg=access' --since today  # every request today
 journalctl --user -u streambox -g 'msg=watched'               # who watched what
 journalctl --user -u streambox -g 'remote=192.168.1.20 '      # one device
-journalctl --user -u streambox -g 'file deleted|restart requested'
+journalctl --user -u streambox -g 'file (deleted|downloaded)|restart requested'
 journalctl --user -u streambox -p warning                     # problems only
 ```
 

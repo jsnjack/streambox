@@ -206,6 +206,7 @@ func (m *browserPlayback) inspect(ctx context.Context, path string) (playbackInf
 	var stderr processLog
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
+	addRequestCPU(ctx, cmd.ProcessState)
 	if err != nil {
 		return playbackInfo{}, fmt.Errorf("inspect video: %w: %s", err, strings.TrimSpace(stderr.String()))
 	}
@@ -263,12 +264,50 @@ type playbackSession struct {
 	dir    string
 	start  float64
 	copy   bool
+	source playbackInfo
 	cancel context.CancelFunc
 	done   chan struct{}
 	ready  chan error
 	timer  *time.Timer // protected by browserPlayback.mu
 	mu     sync.Mutex
 	err    error
+
+	// Usage for the Activity page, protected by mu.
+	mode    string        // conversion mode of the current or last attempt
+	pid     int           // running FFmpeg process, 0 when none runs
+	cpu     time.Duration // CPU time of finished FFmpeg attempts
+	started time.Time
+	ended   time.Time
+	sent    int64
+}
+
+// sessionUsage is what a conversion session has done so far.
+type sessionUsage struct {
+	mode    string
+	cpu     time.Duration // all attempts, including the running one
+	running time.Duration // the running FFmpeg process alone
+	started time.Time
+	ended   time.Time
+	sent    int64
+	failed  bool
+}
+
+func (s *playbackSession) usage() sessionUsage {
+	s.mu.Lock()
+	usage := sessionUsage{mode: s.mode, cpu: s.cpu, started: s.started, ended: s.ended, sent: s.sent, failed: s.err != nil}
+	pid := s.pid
+	s.mu.Unlock()
+	if pid != 0 {
+		usage.running = runningCPU(pid)
+		usage.cpu += usage.running
+	}
+	return usage
+}
+
+func (s *playbackSession) addSent(n int64) {
+	s.mu.Lock()
+	s.sent += n
+	s.mu.Unlock()
 }
 
 func (m *browserPlayback) start(ctx context.Context, path string, info playbackInfo, start float64, force bool) (*playbackSession, error) {
@@ -288,8 +327,9 @@ func (m *browserPlayback) start(ctx context.Context, path string, info playbackI
 		return nil, fmt.Errorf("create playback token: %w", err)
 	}
 	sessionCtx, cancel := context.WithCancel(context.Background())
-	session := &playbackSession{token: hex.EncodeToString(token[:]), path: path, start: start,
-		copy: info.copyVideo() && !force, cancel: cancel, done: make(chan struct{}), ready: make(chan error, 1)}
+	session := &playbackSession{token: hex.EncodeToString(token[:]), path: path, start: start, source: info,
+		copy: info.copyVideo() && !force, cancel: cancel, done: make(chan struct{}), ready: make(chan error, 1),
+		started: time.Now()}
 	if session.copy && start > 0 {
 		keyframe, err := m.keyframeStart(ctx, path, info, start)
 		if err != nil {
@@ -362,6 +402,7 @@ func (m *browserPlayback) keyframeStart(ctx context.Context, path string, info p
 	cmd := exec.CommandContext(ctx, m.ffprobe, "-v", "error", "-select_streams", strconv.Itoa(info.Video.Index),
 		"-read_intervals", fmt.Sprintf("%.3f%%+#1", start+info.SourceStart), "-show_packets", "-show_entries", "packet=pts_time,flags", "-of", "json", path)
 	output, err := cmd.Output()
+	addRequestCPU(ctx, cmd.ProcessState)
 	if err != nil {
 		return 0, fmt.Errorf("find seek keyframe: %w", err)
 	}
@@ -434,6 +475,11 @@ func (m *browserPlayback) close() {
 
 func (s *playbackSession) run(ctx context.Context, ffmpeg, device, path string, info playbackInfo) {
 	defer close(s.done)
+	defer func() {
+		s.mu.Lock()
+		s.ended = time.Now()
+		s.mu.Unlock()
+	}()
 	modes := []string{"software"}
 	if s.copy {
 		modes = []string{"copy"}
@@ -442,7 +488,7 @@ func (s *playbackSession) run(ctx context.Context, ffmpeg, device, path string, 
 	}
 	var lastErr error
 	for _, mode := range modes {
-		ready, err := s.runAttempt(ctx, ffmpeg, playbackArgs(path, s.dir, device, mode, info, s.start))
+		ready, err := s.runAttempt(ctx, ffmpeg, mode, playbackArgs(path, s.dir, device, mode, info, s.start))
 		if ctx.Err() != nil {
 			return
 		}
@@ -469,13 +515,23 @@ func (s *playbackSession) run(ctx context.Context, ffmpeg, device, path string, 
 	s.ready <- fmt.Errorf("could not prepare browser video: %w", lastErr)
 }
 
-func (s *playbackSession) runAttempt(ctx context.Context, ffmpeg string, args []string) (bool, error) {
+func (s *playbackSession) runAttempt(ctx context.Context, ffmpeg, mode string, args []string) (bool, error) {
 	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	var stderr processLog
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		return false, fmt.Errorf("start browser conversion: %w", err)
 	}
+	s.mu.Lock()
+	s.mode, s.pid = mode, cmd.Process.Pid
+	s.mu.Unlock()
+	defer func() {
+		// Wait has returned by now, so ProcessState holds the final usage.
+		s.mu.Lock()
+		s.pid = 0
+		s.cpu += processCPU(cmd.ProcessState)
+		s.mu.Unlock()
+	}()
 	finished := make(chan error, 1)
 	go func() { finished <- cmd.Wait() }()
 	ticker := time.NewTicker(playbackPollInterval)

@@ -140,6 +140,7 @@ func extractThumbnail(ctx context.Context, ffmpeg, path string) ([]byte, error) 
 		var stderr processLog
 		cmd.Stderr = &stderr
 		data, err := cmd.Output()
+		addRequestCPU(ctx, cmd.ProcessState)
 		if err != nil {
 			return nil, fmt.Errorf("extract video frame from %q: %w: %s", path, err, strings.TrimSpace(stderr.String()))
 		}

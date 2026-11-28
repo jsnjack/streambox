@@ -6,10 +6,12 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"streambox/internal/loglevel"
@@ -39,6 +41,8 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		client := s.clients.identify(r)
+		remote := remoteIP(r)
+		s.activity.seen(remote, client, r.UserAgent(), time.Now())
 		trace := slog.Default().Enabled(ctx, loglevel.LevelTrace)
 		soap := trace && r.Method == http.MethodPost
 		if trace {
@@ -63,21 +67,35 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 		if soap {
 			rec.capture = &bytes.Buffer{}
 		}
+		video := strings.HasPrefix(r.URL.Path, "/files/") || strings.HasPrefix(r.URL.Path, "/playback/")
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/files/") {
+			stream := s.activity.startStream(remote, client, r.UserAgent(), note, rec, r.URL.Query().Has("download"))
+			defer s.activity.endStream(stream)
+		}
 		start := time.Now()
 		next.ServeHTTP(rec, r)
 		elapsed := time.Since(start)
 
+		path, cpu, session := note.snapshot()
+		written := rec.written.Load()
+		if session != nil {
+			session.addSent(written)
+		}
+		s.activity.served(remote, path, written, video, session != nil, cpu)
 		access := []slog.Attr{
-			slog.String("remote", remoteIP(r)),
+			slog.String("remote", remote),
 			slog.String("client", string(client)),
 			slog.String("method", r.Method),
 			slog.String("uri", r.RequestURI),
 			slog.Int("status", rec.statusCode()),
-			slog.Int64("bytes", rec.written),
+			slog.Int64("bytes", written),
 			slog.Duration("duration", elapsed.Round(time.Millisecond)),
 		}
-		if note.file != "" {
-			access = append(access, slog.String("file", note.file))
+		if path != "" {
+			access = append(access, slog.String("file", filepath.Base(path)))
+		}
+		if cpu > 0 {
+			access = append(access, slog.Duration("cpu", cpu.Round(time.Millisecond)))
 		}
 		access = append(access, slog.String("user_agent", r.UserAgent()))
 		slog.LogAttrs(ctx, slog.LevelInfo, "access", access...)
@@ -93,7 +111,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			slog.String("uri", r.RequestURI),
 			slog.String("remote", r.RemoteAddr),
 			slog.Int("status", rec.statusCode()),
-			slog.Int64("bytes", rec.written),
+			slog.Int64("bytes", written),
 			slog.Bool("chunked", rec.chunked(r)),
 			slog.Duration("duration", elapsed),
 			slog.String("body", replyBody))
@@ -101,19 +119,57 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 }
 
 // accessNote carries what a handler learned about a request to the access
-// line that logRequests writes after the handler returns.
+// line that logRequests writes after the handler returns, and to the Activity
+// page, which may read it while the request runs.
 type accessNote struct {
-	file string
+	mu      sync.Mutex
+	path    string
+	cpu     time.Duration
+	session *playbackSession
 }
 
 type accessNoteKey struct{}
+
+func (n *accessNote) snapshot() (path string, cpu time.Duration, session *playbackSession) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.path, n.cpu, n.session
+}
+
+func requestNote(r *http.Request) *accessNote {
+	note, _ := r.Context().Value(accessNoteKey{}).(*accessNote)
+	return note
+}
 
 // noteFile names the video a request concerns in its access line. File and
 // thumbnail URLs carry only an ID, which a reader of the log cannot map back
 // to a file once the library changes.
 func noteFile(r *http.Request, path string) {
-	if note, ok := r.Context().Value(accessNoteKey{}).(*accessNote); ok {
-		note.file = filepath.Base(path)
+	if note := requestNote(r); note != nil {
+		note.mu.Lock()
+		note.path = path
+		note.mu.Unlock()
+	}
+}
+
+// noteSession credits the bytes of a browser playback request to its
+// conversion session.
+func noteSession(r *http.Request, session *playbackSession) {
+	if note := requestNote(r); note != nil {
+		note.mu.Lock()
+		note.session = session
+		note.mu.Unlock()
+	}
+}
+
+// addRequestCPU credits the CPU time of a finished helper process, such as
+// FFmpeg making a thumbnail, to the request it ran for and so to the device
+// that sent it.
+func addRequestCPU(ctx context.Context, state *os.ProcessState) {
+	if note, ok := ctx.Value(accessNoteKey{}).(*accessNote); ok {
+		note.mu.Lock()
+		note.cpu += processCPU(state)
+		note.mu.Unlock()
 	}
 }
 
@@ -150,7 +206,7 @@ func formatHeaders(h http.Header) string {
 type recordingWriter struct {
 	http.ResponseWriter
 	status  int
-	written int64
+	written atomic.Int64 // read by the Activity page while a stream runs
 	capture *bytes.Buffer
 }
 
@@ -163,7 +219,7 @@ func (w *recordingWriter) WriteHeader(status int) {
 
 func (w *recordingWriter) Write(p []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(p)
-	w.written += int64(n)
+	w.written.Add(int64(n))
 	if w.capture != nil && w.capture.Len() < traceBodyLimit {
 		w.capture.Write(p[:min(n, traceBodyLimit-w.capture.Len())])
 	}
@@ -174,7 +230,7 @@ func (w *recordingWriter) Write(p []byte) (int, error) {
 func (w *recordingWriter) ReadFrom(src io.Reader) (int64, error) {
 	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok && w.capture == nil {
 		n, err := rf.ReadFrom(src)
-		w.written += n
+		w.written.Add(n)
 		return n, err
 	}
 	return io.Copy(writerOnly{w}, src)
@@ -195,7 +251,7 @@ func (w *recordingWriter) chunked(r *http.Request) bool {
 	return r.ProtoAtLeast(1, 1) &&
 		r.Method != http.MethodHead &&
 		w.Header().Get("Content-Length") == "" &&
-		w.written > chunkingThreshold
+		w.written.Load() > chunkingThreshold
 }
 
 // writerOnly hides a writer's ReadFrom method so io.Copy falls back to Write.
