@@ -57,6 +57,10 @@ internal/
                               VA-API/software H.264 conversion, HLS sessions
                               that run ahead under a SIGSTOP/SIGCONT pacer,
                               segment pruning and buffer cleanup.
+    convert.go                Lower quality on request: /convert/<level>/<id>
+                              as progressive MPEG-TS with DLNA time seek,
+                              the level that fits a link, watch credit from
+                              FFmpeg's position.
     static/                   Player JavaScript/CSS, tv.js/tv.css (Play on TV
                               menu and now-playing bar), vendored hls.js 1.7.3
                               with Apache 2.0 license and provenance.
@@ -257,10 +261,12 @@ files themselves, not state files.
   `streambox-playback-*` dirs removed at start; tests use the temp dir).
   `Server.Close` cancels conversions and removes buffers on process
   shutdown. Browser resume positions, volume and the quality choice live in
-  localStorage, not in server state files. Auto quality (player.js) steps
-  down on a falling buffer under 15 s or a stall, up after a minute above
-  60 s; a relay's measured speed arrives as `X-StreamBox-Link-Speed` and
-  sets the starting level.
+  localStorage, not in server state files. The player (player.js) never
+  changes quality by itself. A stall after 2 s of playback pauses it until
+  the buffer holds a goal (20 s, doubling per stall up to 240 s) or stops
+  growing for 8 s with 5 s in it. After 2 stalls, a **Lower quality**
+  button starts the next level down at the same position. hls.js buffers
+  120 s ahead on TVs and 600 s elsewhere.
 
 - **Playback integration checks.** `go test -tags integration ./internal/server`
   requires FFmpeg/ffprobe and generates synthetic videos to check JPEG frames,
@@ -394,6 +400,25 @@ files themselves, not state files.
   block, because Samsung answers 716 when the first bytes are slow, and
   posts `/relay/play-next`. A relay reports played ranges once more when
   it stops.
+- **Buffer first, lower quality on request.** A slow link gets the
+  original after a longer wait, never a lower quality by itself, because
+  the wait keeps full quality and the server (a small NUC) encodes slowly.
+  Browse lists only `/files/` links. Play on TV through a relay (Go and
+  Kotlin) calls `Hold`: the cache downloads the whole video and returns
+  `startDelay`, the time the rest needs at the measured speed with 1.3 ×
+  headroom, less the video's duration, so playback never overtakes the
+  download. A wait of 15 s or more keeps the session BUFFERING with
+  `startsIn`, rechecked every 5 polls; the TV gets nothing until it ends.
+  The bar's `start` and `lower` actions play the original or a converted
+  stream now; `stop` ends the wait. The app's Take with you badges use the
+  same formula. `/relay/media?quality=lower` picks the best level that
+  fits 70% of the link (`X-StreamBox-Link-Speed`), is smaller than the
+  original and not taller than the source, and says why in `note`.
+  `/convert/<level>/<id>` is MPEG-TS with `DLNA.ORG_OP=10` (time seek, no
+  byte ranges); FFmpeg writes to the reply, so TCP back-pressure paces it.
+  At most 2 run; a third waits 5 s, then 503. Watch credit maps FFmpeg's
+  output time to the same share of the file. The relay's cache asks with
+  `quality=original`, because it keeps the original.
 - **Android app: the same relay in Kotlin, not the Go binary.** Native
   code keeps the APK small (2.6 MB) and lets the core use Android's
   networks directly. Change the protocol in both: `internal/relay` and

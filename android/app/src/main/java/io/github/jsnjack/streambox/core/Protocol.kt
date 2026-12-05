@@ -82,6 +82,14 @@ data class RemoteMedia(
     val mime: String = "",
     val metadata: String = "",
     val next: String = "",
+    /** "original", or the level the server converts the video to. */
+    val quality: String = "",
+    /** Why the TV gets a converted stream, for the person who pressed Play. */
+    val note: String = "",
+    /** Bits per second of the original, 0 while unknown. */
+    val bitrate: Double = 0.0,
+    /** Seconds, 0 while unknown. */
+    val duration: Double = 0.0,
 )
 
 /** A video in the server's /ui/library.json. */
@@ -95,7 +103,41 @@ data class LibraryVideo(
     val mime: String = "",
     val watched: Boolean = false,
     val thumbnail: String = "",
+    /** Bits per second of the original, 0 until the server has probed it. */
+    val bitrate: Double = 0.0,
+    /** Seconds, 0 until the server has probed it. */
+    val duration: Double = 0.0,
 )
+
+/** How a video plays on a TV here right now, for the Take with you list. */
+sealed interface Playability {
+    /** The whole video is on this device. */
+    data object Ready : Playability
+
+    /** The original plays at once, the read-ahead cache staying ahead of the TV. */
+    data object Now : Playability
+
+    /**
+     * The link is slower than the video: Play on TV buffers the original
+     * for [minutes] first, so it then plays to the end without pausing.
+     */
+    data class StartsIn(val minutes: Int) : Playability
+
+    companion object {
+        /**
+         * Decides from the video's [duration] in seconds, its [size] in
+         * bytes, the share already here ([progress], 0 to 1) and the link
+         * [speed] in bits per second, as Play on TV does ([startDelay]);
+         * null while any of them is unknown.
+         */
+        fun of(ready: Boolean, duration: Double, size: Long, progress: Float, speed: Double): Playability? {
+            if (ready) return Ready
+            if (duration <= 0 || speed <= 0 || size <= 0) return null
+            val wait = startDelay((size * (1 - progress.coerceIn(0f, 1f).toDouble())).toLong(), duration, speed)
+            return if (wait < HOLD_MINIMUM_MS) Now else StartsIn(kotlin.math.ceil(wait / 60_000.0).toInt())
+        }
+    }
+}
 
 @Serializable
 data class LibraryList(val name: String = "", val videos: List<LibraryVideo> = emptyList())
@@ -209,7 +251,14 @@ class Upstream(
     fun played(events: List<PlayedEvent>): PlayedAnswer =
         call("POST", "/relay/played", events) { json.encodeToString(PlayedReport.serializer(), PlayedReport(events)) }
 
-    fun media(id: String, base: String): RemoteMedia = call("GET", "/relay/media?id=${encode(id)}&base=${encode(base)}")
+    /**
+     * Describes a video with links under [base]. [quality] "" gives the
+     * original with its duration (Play on TV), [QUALITY_LOWER] a converted
+     * stream that fits this relay's link, "original" the original without
+     * probing it (the cache).
+     */
+    fun media(id: String, base: String, quality: String = ""): RemoteMedia =
+        call("GET", "/relay/media?id=${encode(id)}&base=${encode(base)}" + if (quality.isEmpty()) "" else "&quality=${encode(quality)}")
 
     fun library(): LibraryList = call("GET", "/ui/library.json")
 

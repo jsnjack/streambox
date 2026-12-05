@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,10 @@ type home struct {
 	// prefetched counts /files requests that carried the prefetch header,
 	// plain counts those that did not.
 	prefetched, plain atomic.Int64
+
+	mu sync.Mutex
+	// media lists the queries of the relay's /relay/media requests.
+	media []string
 }
 
 func newHome(t *testing.T) *home {
@@ -73,6 +78,11 @@ func newHome(t *testing.T) *home {
 			} else {
 				h.plain.Add(1)
 			}
+		}
+		if r.URL.Path == "/relay/media" {
+			h.mu.Lock()
+			h.media = append(h.media, r.URL.RawQuery)
+			h.mu.Unlock()
 		}
 		handler.ServeHTTP(w, r)
 	}))
@@ -337,6 +347,19 @@ func TestRelayCache(t *testing.T) {
 		_, ready := r.cache.Stats()
 		return ready == 2
 	})
+	// The cache describes videos by their original, without asking the
+	// server to probe them.
+	h.mu.Lock()
+	media := slices.Clone(h.media)
+	h.mu.Unlock()
+	if len(media) == 0 {
+		t.Error("the cache never described a video")
+	}
+	for _, query := range media {
+		if !strings.Contains(query, "quality=original") {
+			t.Errorf("the cache asked for /relay/media?%s, which the server may convert", query)
+		}
+	}
 
 	// With the server gone, a fresh relay on the same cache still plays.
 	r.stop()
@@ -413,11 +436,11 @@ func TestRelayPlayNext(t *testing.T) {
 	if folder := browse(t, r.http.URL, "playnext"); !strings.Contains(folder, "id=&quot;"+id+"&quot;") {
 		t.Fatalf("Play next = %s", folder)
 	}
-	media, err := remoteLibrary{r.up}.Media(context.Background(), id, r.http.URL)
+	media, err := remoteLibrary{r.up}.Media(context.Background(), id, r.http.URL, "")
 	if err != nil || !strings.HasPrefix(media.URL, r.http.URL+"/files/") || media.Metadata == "" {
 		t.Fatalf("Media = %+v, %v", media, err)
 	}
-	if _, err := (remoteLibrary{r.up}).Media(context.Background(), "nope", r.http.URL); err == nil {
+	if _, err := (remoteLibrary{r.up}).Media(context.Background(), "nope", r.http.URL, ""); err == nil {
 		t.Error("an unknown video has media")
 	}
 }

@@ -16,14 +16,24 @@ import (
 // Library describes videos to the API.
 type Library interface {
 	// Media describes the video with the given ID for a TV, with its URLs
-	// under base, such as http://192.168.1.5:8080.
-	Media(ctx context.Context, id, base string) (Media, error)
+	// under base, such as http://192.168.1.5:8080. quality is "" for the
+	// original, or QualityLower for a converted stream that fits a slow
+	// link; a library that cannot convert describes the original.
+	Media(ctx context.Context, id, base, quality string) (Media, error)
 	// Next returns the ID of the video to play after id, or "" for none.
 	Next(ctx context.Context, id string) (string, error)
 }
 
 // ErrUnknownVideo is what Library.Media returns for an ID it does not know.
 var ErrUnknownVideo = errors.New("unknown video")
+
+// QualityLower asks Library.Media for a converted stream that fits the
+// link, for when the person pressing Play would rather not wait for the
+// buffer.
+const QualityLower = "lower"
+
+// errNotHolding answers a request to end a wait that is already over.
+var errNotHolding = errors.New("the video is no longer waiting to start")
 
 const (
 	// startGrace is how long after a play command a stopped TV is still
@@ -38,13 +48,19 @@ const (
 	// volumeEvery: the volume is read on every this many polls.
 	volumeEvery    = 5
 	commandTimeout = 30 * time.Second
+	// holdMinimum: shorter buffer waits are left to Prepare, which waits
+	// up to 15 s for the first bytes anyway.
+	holdMinimum = 15 * time.Second
+	// holdEvery: a session waiting for the buffer checks it on every this
+	// many polls.
+	holdEvery = 5
 )
 
 // API serves the web UI's Play on TV endpoints under /ui/tv:
 //
 //	GET  /ui/tv          the TVs found ({"tvs":[…],"searching":bool}); ?refresh=1 searches again
-//	POST /ui/tv/play     {"tv":id,"id":video,"next":bool} loads and plays a video
-//	POST /ui/tv/control  {"tv":id,"action":"pause|resume|stop|seek|volume|next","value":n}
+//	POST /ui/tv/play     {"tv":id,"id":video,"next":bool,"quality":""|"lower"} loads and plays a video
+//	POST /ui/tv/control  {"tv":id,"action":"pause|resume|stop|seek|volume|next|start|lower","value":n}
 //	GET  /ui/tv/status   what each TV playing a video from here is doing
 type API struct {
 	Finder  *Finder
@@ -56,6 +72,14 @@ type API struct {
 	// bytes are ready when the TV asks: Samsung TVs give up at once
 	// (error 716) otherwise. The relay starts its download here.
 	Prepare func(ctx context.Context, id string)
+	// Hold, when set, keeps a video downloading for a TV about to play it
+	// and returns how long the TV should wait before it starts, so that
+	// playback does not catch up with the download (0: at once). The relay
+	// sets it from its read-ahead cache: on a slow VPN, Play on TV buffers
+	// the original rather than lower its quality. The session then shows
+	// BUFFERING; the actions start (play now) and lower (play a converted
+	// stream now) end the wait early.
+	Hold func(ctx context.Context, id string, media Media) time.Duration
 	// LocalAddr returns this machine's address on the network of the TV
 	// at host; nil asks the routing table.
 	LocalAddr func(host string) (string, error)
@@ -67,11 +91,16 @@ type API struct {
 	sessions map[string]*session
 }
 
-// session is one TV playing a video sent from here.
+// session is one TV playing a video sent from here, or waiting for it to
+// buffer.
 type session struct {
 	device  Device
 	id      string
 	title   string
+	media   Media // what was sent to the TV, or waits to be
+	holding bool  // waiting for the buffer before sending media
+	startAt time.Time
+	failed  bool // the TV refused the video after the wait
 	next    bool
 	status  Status
 	volume  int // -1 until read
@@ -95,6 +124,9 @@ type SessionView struct {
 	Volume   int     `json:"volume"`
 	Next     bool    `json:"next"`
 	Message  string  `json:"message,omitempty"`
+	// StartsIn is, while State is BUFFERING, the seconds until the TV
+	// starts.
+	StartsIn float64 `json:"startsIn,omitempty"`
 }
 
 func (a *API) controller() *Controller {
@@ -183,11 +215,13 @@ func (a *API) servePlay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var request struct {
-		TV   string `json:"tv"`
-		ID   string `json:"id"`
-		Next bool   `json:"next"`
+		TV      string `json:"tv"`
+		ID      string `json:"id"`
+		Next    bool   `json:"next"`
+		Quality string `json:"quality"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&request); err != nil ||
+		request.Quality != "" && request.Quality != QualityLower {
 		writeJSON(w, http.StatusBadRequest, failure{Error: "invalid request"})
 		return
 	}
@@ -198,37 +232,65 @@ func (a *API) servePlay(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), commandTimeout)
 	defer cancel()
-	title, err := a.play(ctx, device, request.ID)
+	media, err := a.media(ctx, device, request.ID, request.Quality)
+	if err == nil && request.Quality == "" {
+		if wait := a.hold(ctx, request.ID, media); wait > 0 {
+			a.startSession(device, request.ID, media, request.Next, wait)
+			slog.Info("buffering before playing on TV", "tv", device.Name, "title", media.Title, "wait", wait.Round(time.Second))
+			writeJSON(w, http.StatusOK, struct {
+				Title    string  `json:"title"`
+				StartsIn float64 `json:"startsIn"`
+			}{media.Title, wait.Seconds()})
+			return
+		}
+	}
+	if err == nil {
+		err = a.send(ctx, device, request.ID, media)
+	}
 	if err != nil {
 		status, reply := explain(device, err)
 		slog.Warn("play on TV", "tv", device.Name, "err", err)
 		writeJSON(w, status, reply)
 		return
 	}
-	a.startSession(device, request.ID, title, request.Next)
+	a.startSession(device, request.ID, media, request.Next, 0)
 	writeJSON(w, http.StatusOK, struct {
 		Title string `json:"title"`
-	}{title})
+		Note  string `json:"note,omitempty"`
+	}{media.Title, media.Note})
 }
 
-// play sends one video to a TV and returns its title.
-func (a *API) play(ctx context.Context, device Device, id string) (string, error) {
+// media describes a video for a TV, with links it can reach.
+func (a *API) media(ctx context.Context, device Device, id, quality string) (Media, error) {
 	base, err := a.base(device)
 	if err != nil {
-		return "", err
+		return Media{}, err
 	}
-	media, err := a.Library.Media(ctx, id, base)
-	if err != nil {
-		return "", err
+	return a.Library.Media(ctx, id, base, quality)
+}
+
+// hold returns how long a TV should wait for a video to buffer, or 0 when
+// it can start now.
+func (a *API) hold(ctx context.Context, id string, media Media) time.Duration {
+	if a.Hold == nil {
+		return 0
 	}
+	if wait := a.Hold(ctx, id, media); wait >= holdMinimum {
+		return wait
+	}
+	return 0
+}
+
+// send gets a video's first bytes ready and plays it on the TV.
+func (a *API) send(ctx context.Context, device Device, id string, media Media) error {
 	if a.Prepare != nil {
 		a.Prepare(ctx, id)
 	}
 	if err := a.controller().Play(ctx, device, media); err != nil {
-		return "", err
+		return err
 	}
-	slog.Info("playing on TV", "tv", device.Name, "title", media.Title)
-	return media.Title, nil
+	slog.Info("playing on TV", "tv", device.Name, "title", media.Title, "note", media.Note)
+	return nil
 }
 
 // explain turns a failed command into a reply for the person holding the
@@ -290,11 +352,13 @@ func routeAddr(host string) (string, error) {
 }
 
 // startSession replaces any session on the TV with a new one and starts
-// following it.
-func (a *API) startSession(device Device, id, title string, next bool) {
+// following it. A session with a wait holds the video until then.
+func (a *API) startSession(device Device, id string, media Media, next bool, wait time.Duration) {
 	ctx, cancel := context.WithCancel(context.Background())
-	current := &session{device: device, id: id, title: title, next: next, volume: -1,
-		started: time.Now(), lastOK: time.Now(), cancel: cancel, status: Status{State: "TRANSITIONING"}}
+	now := time.Now()
+	current := &session{device: device, id: id, title: media.Title, media: media, next: next, volume: -1,
+		holding: wait > 0, startAt: now.Add(wait),
+		started: now, lastOK: now, cancel: cancel, status: Status{State: "TRANSITIONING"}}
 	a.mu.Lock()
 	if a.sessions == nil {
 		a.sessions = make(map[string]*session)
@@ -318,6 +382,11 @@ func (a *API) follow(ctx context.Context, current *session) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		if skip, end := a.waitForBuffer(ctx, current, polls); end {
+			return
+		} else if skip {
+			continue
 		}
 		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		status, err := a.controller().Status(callCtx, current.device)
@@ -369,8 +438,78 @@ func (a *API) follow(ctx context.Context, current *session) {
 	}
 }
 
-// playNext sends the video after id to the session's TV and reports
-// whether it plays.
+// waitForBuffer runs a session that holds its video until enough is
+// buffered: it asks Hold again on every holdEvery polls and starts the TV
+// once the wait is over. skip means this poll is done; end, that the
+// session is over.
+func (a *API) waitForBuffer(ctx context.Context, current *session, polls int) (skip, end bool) {
+	a.mu.Lock()
+	holding, failed, stopped, id, media := current.holding, current.failed, current.stopped, current.id, current.media
+	a.mu.Unlock()
+	if failed {
+		return true, time.Since(stopped) > stoppedLinger
+	}
+	if !holding {
+		return false, false
+	}
+	if polls%holdEvery != 0 {
+		return true, false
+	}
+	if wait := a.hold(ctx, id, media); wait > 0 {
+		a.mu.Lock()
+		current.startAt = time.Now().Add(wait)
+		a.mu.Unlock()
+		return true, false
+	}
+	playCtx, cancel := context.WithTimeout(ctx, commandTimeout)
+	defer cancel()
+	if _, err := a.startHeld(playCtx, current, ""); err != nil && !errors.Is(err, errNotHolding) {
+		if ctx.Err() != nil {
+			return true, true
+		}
+		_, reply := explain(current.device, err)
+		slog.Warn("play on TV after buffering", "tv", current.device.Name, "err", err)
+		a.mu.Lock()
+		current.holding, current.failed = false, true
+		current.message = strings.TrimSpace(reply.Error + " " + reply.Hint)
+		current.status, current.stopped = Status{State: "STOPPED"}, time.Now()
+		a.mu.Unlock()
+	}
+	return true, false
+}
+
+// startHeld ends a session's wait: it sends the held video, or with a
+// quality a converted one, to the TV. On failure the session waits on.
+func (a *API) startHeld(ctx context.Context, current *session, quality string) (Media, error) {
+	a.mu.Lock()
+	if !current.holding {
+		a.mu.Unlock()
+		return Media{}, errNotHolding
+	}
+	current.holding = false
+	id, media := current.id, current.media
+	a.mu.Unlock()
+	var err error
+	if quality != "" {
+		media, err = a.media(ctx, current.device, id, quality)
+	}
+	if err == nil {
+		err = a.send(ctx, current.device, id, media)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err != nil {
+		current.holding = true
+		return Media{}, err
+	}
+	current.media, current.title = media, media.Title
+	current.started, current.stopped = time.Now(), time.Time{}
+	current.status = Status{State: "TRANSITIONING"}
+	return media, nil
+}
+
+// playNext sends the video after id to the session's TV, or holds it while
+// it buffers, and reports whether the session goes on.
 func (a *API) playNext(ctx context.Context, current *session, id string) bool {
 	nextID, err := a.Library.Next(ctx, id)
 	if err != nil || nextID == "" {
@@ -378,15 +517,27 @@ func (a *API) playNext(ctx context.Context, current *session, id string) bool {
 	}
 	playCtx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
-	title, err := a.play(playCtx, current.device, nextID)
+	media, err := a.media(playCtx, current.device, nextID, "")
 	if err != nil {
 		slog.Warn("play next episode on TV", "tv", current.device.Name, "err", err)
 		return false
 	}
+	wait := a.hold(playCtx, nextID, media)
 	a.mu.Lock()
-	current.id, current.title, current.started = nextID, title, time.Now()
-	current.status = Status{State: "TRANSITIONING"}
-	current.stopped = time.Time{}
+	current.id, current.title, current.media = nextID, media.Title, media
+	current.status, current.stopped, current.message = Status{State: "TRANSITIONING"}, time.Time{}, ""
+	current.holding, current.startAt = wait > 0, time.Now().Add(wait)
+	a.mu.Unlock()
+	if wait > 0 {
+		slog.Info("buffering the next episode", "tv", current.device.Name, "title", media.Title, "wait", wait.Round(time.Second))
+		return true
+	}
+	if err := a.send(playCtx, current.device, nextID, media); err != nil {
+		slog.Warn("play next episode on TV", "tv", current.device.Name, "err", err)
+		return false
+	}
+	a.mu.Lock()
+	current.started = time.Now()
 	a.mu.Unlock()
 	return true
 }
@@ -415,10 +566,15 @@ func (a *API) Sessions() []SessionView {
 	defer a.mu.Unlock()
 	views := make([]SessionView, 0, len(a.sessions))
 	for _, current := range a.sessions {
-		views = append(views, SessionView{TV: current.device.ID, TVName: current.device.Name, Samsung: current.device.Samsung(),
+		view := SessionView{TV: current.device.ID, TVName: current.device.Name, Samsung: current.device.Samsung(),
 			ID: current.id, Title: current.title, State: current.status.State,
 			Position: current.status.Position.Seconds(), Duration: current.status.Duration.Seconds(),
-			Volume: current.volume, Next: current.next, Message: current.message})
+			Volume: current.volume, Next: current.next, Message: current.message}
+		if current.holding {
+			view.State, view.Position, view.Duration = "BUFFERING", 0, current.media.Duration
+			view.StartsIn = max(0, time.Until(current.startAt).Seconds())
+		}
+		views = append(views, view)
 	}
 	return views
 }
@@ -451,7 +607,43 @@ func (a *API) serveControl(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	control := a.controller()
 	var err error
+	if current != nil {
+		a.mu.Lock()
+		holding := current.holding
+		a.mu.Unlock()
+		if holding && request.Action != "start" && request.Action != "lower" && request.Action != "next" {
+			// Nothing of ours plays on the TV yet: stop only ends the wait.
+			if request.Action == "stop" {
+				a.endSession(current)
+				writeJSON(w, http.StatusOK, struct{}{})
+			} else {
+				writeJSON(w, http.StatusConflict, failure{Error: "The video has not started yet."})
+			}
+			return
+		}
+	}
 	switch request.Action {
+	case "start", "lower":
+		if current == nil {
+			writeJSON(w, http.StatusConflict, failure{Error: errNotHolding.Error()})
+			return
+		}
+		quality := ""
+		if request.Action == "lower" {
+			quality = QualityLower
+		}
+		var media Media
+		if media, err = a.startHeld(ctx, current, quality); err == nil {
+			writeJSON(w, http.StatusOK, struct {
+				Title string `json:"title"`
+				Note  string `json:"note,omitempty"`
+			}{media.Title, media.Note})
+			return
+		}
+		if errors.Is(err, errNotHolding) {
+			writeJSON(w, http.StatusConflict, failure{Error: "The video has already started."})
+			return
+		}
 	case "pause":
 		err = control.Pause(ctx, device)
 	case "resume":

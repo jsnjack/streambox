@@ -14,7 +14,10 @@ Go binary.
   sharing, so its Play on TV menu finds the TVs here.
 - **Take with you**: tick videos to keep on the device. They download at once
   and play on the TV here even while the VPN is down (Play on TV from this
-  list uses the description the cache kept).
+  list uses the description the cache kept). While sharing, each video says
+  whether it is Ready (here whole), Plays now (the VPN carries 1.3 times its
+  bitrate), or Starts in N min, at full quality: the wait Play on TV would
+  hold it for, so that the rest downloads before the TV gets there.
 - A Quick Settings tile starts and stops sharing.
 
 > **Devices.** `minSdk` is 29 (Android 10), so an old tablet at the other

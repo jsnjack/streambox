@@ -99,6 +99,7 @@ type Server struct {
 	access     accessControl
 	tv         *renderer.API
 	relays     relayRegistry
+	converts   chan struct{} // slots for converted streams (convert.go)
 
 	// Auto-regen state. A library change marks regenPending=true; the next
 	// gate evaluation (BumpUpdateID or the background ticker) fires
@@ -154,6 +155,7 @@ func New(cfg Config) *Server {
 			arpPath:    "/proc/net/arp",
 		},
 		playback: newBrowserPlayback(cfg.PlaybackDir),
+		converts: make(chan struct{}, convertLimit),
 	}
 	interfaces := cfg.TVInterfaces
 	if interfaces == nil {
@@ -168,6 +170,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("/contentdirectory/events", s.handleEvents)
 	s.mux.HandleFunc("/connectionmanager/events", s.handleEvents)
 	s.mux.HandleFunc("/files/", s.serveFile)
+	s.mux.HandleFunc(convertPrefix, s.serveConverted)
 	s.mux.HandleFunc("/thumbnails/", s.serveThumbnail)
 	s.mux.HandleFunc("/playback/", s.servePlaybackFile)
 	s.mux.HandleFunc("/ui/assets/", s.servePlayerAsset)
@@ -476,8 +479,6 @@ func (s *Server) buildDIDL(view didlView, objs []media.Object, parentCtx string)
 				o.ID, parentCtx, n, s.updateID.Load(), escXML(o.Title),
 			)
 		case *media.Item:
-			url := base + "/files/" + o.ID
-			proto := fmt.Sprintf("http-get:*:%s:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000", o.MIMEType)
 			art := ""
 			if s.thumbnails != nil {
 				art = fmt.Sprintf(`<upnp:albumArtURI dlna:profileID="JPEG_TN">%s%s</upnp:albumArtURI>`, base, thumbnailPath(o, s.cfg.Marks.Marked(o.Path)))
@@ -486,10 +487,9 @@ func (s *Server) buildDIDL(view didlView, objs []media.Object, parentCtx string)
 				`<item id=%q parentID=%q restricted="1">`+
 					`<dc:title>%s</dc:title>`+
 					`<upnp:class>object.item.videoItem</upnp:class>`+
-					`%s`+
-					`<res protocolInfo=%q size="%d">%s</res>`+
+					`%s%s`+
 					`</item>`,
-				o.ID, parentCtx, escXML(o.Title), art, proto, o.Size, url,
+				o.ID, parentCtx, escXML(o.Title), art, s.resources(view, o),
 			)
 		}
 	}
@@ -498,10 +498,30 @@ func (s *Server) buildDIDL(view didlView, objs []media.Object, parentCtx string)
 }
 
 // didlView is what a DIDL-Lite reply depends on besides the objects: the
-// base URL for links, and a relay's ▶ Play next videos.
+// base URL for links, and for a relay its ▶ Play next videos, its link
+// speed and the videos it holds whole.
 type didlView struct {
 	base     string
 	playNext []media.Object
+	// level, when set, describes the video converted to that level instead
+	// of the file: Play on TV at a lower quality, which only the person
+	// pressing Play asks for.
+	level *playbackLevel
+}
+
+// resources returns an item's res element: the file, or the converted
+// stream the view asks for.
+func (s *Server) resources(view didlView, o *media.Item) string {
+	if view.level == nil {
+		return fmt.Sprintf(`<res protocolInfo="http-get:*:%s:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000" size="%d">%s/files/%s</res>`,
+			o.MIMEType, o.Size, view.base, o.ID)
+	}
+	duration := ""
+	if info, ok := s.playback.cached(o.Path); ok && info.Duration > 0 {
+		duration = fmt.Sprintf(` duration="%s"`, didlDuration(info.Duration))
+	}
+	return fmt.Sprintf(`<res protocolInfo="http-get:*:%s:%s"%s>%s%s%s/%s</res>`,
+		convertMIME, convertFeatures, duration, view.base, convertPrefix, view.level.Name, o.ID)
 }
 
 // ----- ConnectionManager:1 SOAP control -----
@@ -572,14 +592,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	if (s.cfg.History != nil || s.cfg.Marks != nil) && !download && !s.prefetch(r) {
 		client, size := remoteIP(r), info.Size()
 		w = &countingWriter{ResponseWriter: w, onWrite: func(offset int64, n int) {
-			started, finished := s.watching.add(client, item.ID, size, offset, int64(n), time.Now())
-			if started && s.cfg.History != nil {
-				s.cfg.History.Record(item)
-				s.audit(r, activityWatched, item.Path)
-			}
-			if finished {
-				s.markWatched(r, item)
-			}
+			s.creditWatching(r, item, client, size, offset, int64(n))
 		}}
 	}
 	http.ServeContent(w, r, info.Name(), info.ModTime(), f)

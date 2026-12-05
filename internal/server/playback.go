@@ -117,20 +117,19 @@ func (s *Server) servePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		DirectURL  string      `json:"directURL"`
 		CanConvert bool        `json:"canConvert"`
 		Levels     []levelInfo `json:"levels"`
-		Speed      float64     `json:"speed"`
 	}{info.Duration, info.Bitrate, info.DirectType, "/files/" + item.ID, err == nil && s.playback.ffmpeg != "" && info.Duration > 0,
-		levels, linkSpeed(r)})
+		levels})
 }
 
-// levelInfo describes a quality level to the player, which picks one.
+// levelInfo describes a quality level to the player's quality menu.
 type levelInfo struct {
 	Name string `json:"name"`
 	Bits int    `json:"bits"`
 }
 
 // linkSpeedHeader carries the speed, in bits per second, that a relay
-// measured on its link to this server. The player starts at a quality
-// that fits it.
+// measured on its link to this server. Play on TV's "lower quality" picks
+// a level that fits it.
 const linkSpeedHeader = "X-StreamBox-Link-Speed"
 
 // linkSpeed returns the speed a relay reported for the request, or 0.
@@ -313,10 +312,10 @@ const uiWatchPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <div class="player" id="player">
 <video id="video" playsinline preload="metadata"></video>
 <p class="notice" id="notice" role="status" hidden></p>
-<div class="overlay" id="overlay"><button id="start" class="start" aria-label="Play video">▶</button><p id="status" role="status" aria-live="polite">Preparing your video…</p></div>
+<div class="overlay" id="overlay"><button id="start" class="start" aria-label="Play video">▶</button><p id="status" role="status" aria-live="polite">Preparing your video…</p><button id="lower" class="lower" hidden>Lower quality</button></div>
 <div class="controls">
 <div class="seek"><input id="timeline" class="timeline" type="range" min="0" max="0" step="0.1" value="0" aria-label="Playback position" disabled><div class="buffered-track" aria-hidden="true"><span id="buffered"></span></div></div>
-<div class="control-row"><button id="toggle" aria-label="Play" title="Play / pause (Space)">▶</button><button id="rewind" aria-label="Back 10 seconds" title="Back 10 seconds (←)">↶ 10</button><button id="forward" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">10 ↷</button><span id="time" class="time">0:00 / 0:00</span><div class="spacer"></div><select id="quality" aria-label="Quality" title="Quality"><option value="auto">Auto</option><option value="original">Original</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select><button id="mute" aria-label="Mute" title="Mute (M)">♪</button><input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume"><button id="fullscreen" aria-label="Fullscreen" title="Fullscreen (F)">⛶</button></div>
+<div class="control-row"><button id="toggle" aria-label="Play" title="Play / pause (Space)">▶</button><button id="rewind" aria-label="Back 10 seconds" title="Back 10 seconds (←)">↶ 10</button><button id="forward" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">10 ↷</button><span id="time" class="time">0:00 / 0:00</span><div class="spacer"></div><select id="quality" aria-label="Quality" title="Quality"><option value="original">Original</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select><button id="mute" aria-label="Mute" title="Mute (M)">♪</button><input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume"><button id="fullscreen" aria-label="Fullscreen" title="Fullscreen (F)">⛶</button></div>
 </div></div>
 <div class="below"><p>Space to pause · ← → to skip · F for fullscreen</p><button id="retry" hidden>Retry playback</button></div>
 </main></body></html>`

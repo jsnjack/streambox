@@ -34,7 +34,7 @@ func TestTVLibrary(t *testing.T) {
 		t.Fatalf("items = %+v", items)
 	}
 	lib := tvLibrary{s}
-	video, err := lib.Media(context.Background(), first.ID, "http://192.168.0.23:8080")
+	video, err := lib.Media(context.Background(), first.ID, "http://192.168.0.23:8080", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestTVLibrary(t *testing.T) {
 	if err := xml.Unmarshal([]byte(video.Metadata), &didl); err != nil || didl.Res != video.URL {
 		t.Errorf("metadata res = %q, %v: %s", didl.Res, err, video.Metadata)
 	}
-	if _, err := lib.Media(context.Background(), "missing", "http://x"); err != renderer.ErrUnknownVideo {
+	if _, err := lib.Media(context.Background(), "missing", "http://x", ""); err != renderer.ErrUnknownVideo {
 		t.Errorf("missing video err = %v", err)
 	}
 	for id, want := range map[string]string{first.ID: second.ID, second.ID: last.ID, last.ID: "", "missing": ""} {

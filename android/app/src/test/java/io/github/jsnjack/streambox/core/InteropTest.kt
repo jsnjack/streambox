@@ -7,6 +7,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.DataInputStream
 import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -69,6 +70,19 @@ class InteropTest {
             assertTrue(upstream.media(id, "http://192.168.0.23:8080").metadata.contains("http://192.168.0.23:8080/files/$id"))
 
             client.execute("POST", "$base/ui/delete?id=$id", body = ByteArray(0)).use { assertEquals(403, it.status) }
+
+            // A converted stream passes through as FFmpeg makes it, with the
+            // DLNA time seek both ways.
+            val seek = Headers().apply { this["TimeSeekRange.dlna.org"] = "npt=10-" }
+            client.execute("GET", "$base/convert/480p/$id", seek, readTimeout = 60_000).use {
+                assertEquals(200, it.status)
+                assertEquals("video/mpeg", it.headers["Content-Type"])
+                val range = it.headers["TimeSeekRange.dlna.org"].orEmpty()
+                assertTrue(range, range.startsWith("npt=10.000-"))
+                val packets = ByteArray(188 * 100)
+                DataInputStream(it.body).readFully(packets)
+                for (i in packets.indices step 188) assertEquals("MPEG-TS sync byte at $i", 0x47.toByte(), packets[i])
+            }
 
             // The relay reports in: the Away page shows the network it shares.
             assertTrue(eventually(10_000) {

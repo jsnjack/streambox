@@ -175,3 +175,86 @@ func TestPlaybackHTTPConversion(t *testing.T) {
 		}
 	})
 }
+
+// convertedFixture serves a converted stream of a short video and returns
+// the reply and what ffprobe makes of it.
+func convertedFixture(t *testing.T, device, seek string) (*httptest.ResponseRecorder, playbackInfo, *Server, *media.Item) {
+	t.Helper()
+	path := playbackFixture(t, "mpeg4", "ac3", "mkv", "320x180", "8")
+	library, err := media.NewLibrary(filepath.Dir(path), 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newTestServer(t, Config{Library: library, History: &media.WatchHistory{}, Marks: &media.WatchMarks{}})
+	s.playback.device = device
+	t.Cleanup(s.Close)
+	item := library.AllItems()[0]
+	r := httptest.NewRequest(http.MethodGet, "/convert/480p/"+item.ID, nil)
+	if seek != "" {
+		r.Header.Set(timeSeekHeader, seek)
+	}
+	w := httptest.NewRecorder()
+	s.mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("convert = %d %s", w.Code, w.Body.String())
+	}
+	out := filepath.Join(t.TempDir(), "converted.ts")
+	if err := os.WriteFile(out, w.Body.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := newBrowserPlayback("")
+	t.Cleanup(m.close)
+	info, err := m.inspect(context.Background(), out)
+	if err != nil {
+		t.Fatalf("probe the converted stream: %v", err)
+	}
+	return w, info, s, item
+}
+
+func TestConvertedStream(t *testing.T) {
+	t.Run("MPEG-TS with H.264 and AAC, counted as watching", func(t *testing.T) {
+		w, info, s, item := convertedFixture(t, "", "")
+		body := w.Body.Bytes()
+		if len(body) < 188*10 || len(body)%188 != 0 {
+			t.Fatalf("stream is %d bytes, not whole 188-byte packets", len(body))
+		}
+		for i := 0; i < len(body); i += 188 {
+			if body[i] != 0x47 {
+				t.Fatalf("no MPEG-TS sync byte at %d", i)
+			}
+		}
+		if info.Video.Codec != "h264" || info.Audio == nil || info.Audio.Codec != "aac" {
+			t.Errorf("codecs = %+v, audio %+v", info.Video, info.Audio)
+		}
+		if info.Video.Height > 180 {
+			t.Errorf("height %d: a 180p source must not be scaled up", info.Video.Height)
+		}
+		if info.Duration < 7 || info.Duration > 9 {
+			t.Errorf("duration = %v, want about 8 s", info.Duration)
+		}
+		if len(s.cfg.History.List()) != 1 || !s.cfg.Marks.Marked(item.Path) {
+			t.Errorf("history %d entries, watched %v: a whole converted stream counts as watching it", len(s.cfg.History.List()), s.cfg.Marks.Marked(item.Path))
+		}
+	})
+	// VA-API when this machine's driver encodes H.264, else the software
+	// fallback after its errors: either way, a playable stream.
+	t.Run("this machine's render device", func(t *testing.T) {
+		const device = "/dev/dri/renderD128"
+		if _, err := os.Stat(device); err != nil {
+			t.Skip("no VA-API render device")
+		}
+		_, info, _, _ := convertedFixture(t, device, "")
+		if info.Video.Codec != "h264" || info.Duration < 7 {
+			t.Errorf("video %+v, duration %v", info.Video, info.Duration)
+		}
+	})
+	t.Run("time seek starts later, after a hardware failure", func(t *testing.T) {
+		w, info, _, _ := convertedFixture(t, "/nonexistent-render-device", "npt=5-")
+		if got := w.Header().Get(timeSeekHeader); got != "npt=5.000-8.000/8.000" {
+			t.Errorf("TimeSeekRange reply = %q", got)
+		}
+		if info.Duration < 2 || info.Duration > 4 {
+			t.Errorf("duration = %v, want about 3 s after seeking to 5 of 8", info.Duration)
+		}
+	})
+}

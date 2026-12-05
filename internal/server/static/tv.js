@@ -16,6 +16,12 @@
     const minutes = String(Math.floor(time / 60) % 60), seconds = String(time % 60).padStart(2, '0');
     return time >= 3600 ? `${Math.floor(time / 3600)}:${minutes.padStart(2, '0')}:${seconds}` : `${minutes}:${seconds}`;
   }
+  // wait says how long until a buffering video starts.
+  function wait(value) {
+    const minutes = Math.ceil(Math.max(0, value || 0) / 60);
+    if (minutes <= 1) return 'about a minute';
+    return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes} min`;
+  }
   function toast(message, hint) {
     let node = document.getElementById('tv-toast');
     if (!node) { node = element('div', 'tv-toast'); node.id = 'tv-toast'; node.setAttribute('role', 'alert'); document.body.appendChild(node); }
@@ -93,14 +99,19 @@
     toast(`Sending to ${tv.name}…`, tv.samsung ? 'If the TV asks whether to allow this device, choose Allow.' : '');
     try {
       const data = await request('/ui/tv/play', { tv: tv.id, id, next: true });
-      toast(`Playing “${data.title}” on ${tv.name}`);
+      if (data.startsIn) {
+        toast(`“${data.title}” starts on ${tv.name} in ${wait(data.startsIn)}`,
+          'The connection home is slower than this video, so StreamBox downloads ahead first: then it plays to the end at full quality without pausing. The bar below can start it now, or at a lower quality.');
+      } else toast(`Playing “${data.title}” on ${tv.name}`, data.note);
       poll();
     } catch (error) { toast(error.message, error.hint); }
   }
   async function control(session, action, value) {
     pending[session.tv] = Date.now();
-    try { await request('/ui/tv/control', { tv: session.tv, action, value }); }
-    catch (error) { toast(error.message, error.hint); }
+    try {
+      const data = await request('/ui/tv/control', { tv: session.tv, action, value });
+      if (data.note) toast(`Playing “${data.title}” on ${session.tvName}`, data.note);
+    } catch (error) { toast(error.message, error.hint); }
     poll();
   }
 
@@ -109,6 +120,7 @@
       case 'PLAYING': return 'Playing';
       case 'PAUSED_PLAYBACK': return 'Paused';
       case 'TRANSITIONING': return 'Starting…';
+      case 'BUFFERING': return 'Buffering';
       case 'STOPPED': case 'NO_MEDIA_PRESENT': return 'Stopped';
       default: return session.state || 'Starting…';
     }
@@ -138,11 +150,23 @@
       fill.style.width = session.duration ? `${Math.min(100, (100 * session.position) / session.duration)}%` : '0';
       progress.appendChild(fill);
       const info = element('div', 'tv-info');
+      const buffering = session.state === 'BUFFERING';
       info.append(element('strong', '', session.title || 'Video'),
-        element('span', '', `${stateLabel(session)} on ${session.tvName} · ${clock(session.position)}${session.duration ? ` / ${clock(session.duration)}` : ''}`));
+        element('span', '', buffering
+          ? `Buffering for ${session.tvName} · starts in ${wait(session.startsIn)}`
+          : `${stateLabel(session)} on ${session.tvName} · ${clock(session.position)}${session.duration ? ` / ${clock(session.duration)}` : ''}`));
       if (session.message) info.appendChild(element('span', 'tv-message', session.message));
       const paused = session.state === 'PAUSED_PLAYBACK';
       const controls = element('div', 'tv-controls');
+      if (buffering) {
+        controls.append(
+          button('Play now', 'Start the original now: it may pause to buffer', () => control(session, 'start')),
+          button('Lower quality now', 'Start now at a quality the connection carries', () => control(session, 'lower')),
+          button('■', 'Stop waiting', () => control(session, 'stop')));
+        row.append(progress, info, controls);
+        bar.appendChild(row);
+        continue;
+      }
       controls.append(
         button('↶10', 'Back 10 seconds', () => control(session, 'seek', Math.max(0, session.position - 10))),
         button(paused ? '▶' : '❚❚', paused ? 'Resume' : 'Pause', () => control(session, paused ? 'resume' : 'pause')),

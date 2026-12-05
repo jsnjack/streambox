@@ -142,10 +142,14 @@ type libraryEntry struct {
 	MIMEType  string `json:"mime"`
 	Watched   bool   `json:"watched"`
 	Thumbnail string `json:"thumbnail,omitempty"`
+	// Bitrate (bits per second) and Duration (seconds) are known once the
+	// file was probed; the first request queues the probes.
+	Bitrate  float64 `json:"bitrate,omitempty"`
+	Duration float64 `json:"duration,omitempty"`
 }
 
-// serveLibraryJSON lists every video with its folder, episode code and
-// watched mark.
+// serveLibraryJSON lists every video with its folder, episode code,
+// watched mark, and bitrate and duration where known.
 func (s *Server) serveLibraryJSON(w http.ResponseWriter, r *http.Request) {
 	if !playbackMethod(w, r, http.MethodGet) {
 		return
@@ -161,6 +165,11 @@ func (s *Server) serveLibraryJSON(w http.ResponseWriter, r *http.Request) {
 		}
 		if s.thumbnails != nil {
 			entry.Thumbnail = thumbnailPath(item, watched)
+		}
+		if info, ok := s.playback.cached(item.Path); ok {
+			entry.Bitrate, entry.Duration = info.Bitrate, info.Duration
+		} else {
+			s.playback.probeLater(item.Path)
 		}
 		entries = append(entries, entry)
 	}

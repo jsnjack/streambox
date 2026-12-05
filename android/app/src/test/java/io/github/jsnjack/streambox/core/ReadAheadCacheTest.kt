@@ -19,6 +19,7 @@ class ReadAheadCacheTest {
     private val video = ByteArray((5.5 * (1 shl 20)).toInt()) { (it * 31 % 251).toByte() }
     private val down = AtomicBoolean(false)
     private val prefetched = AtomicLong(0)
+    private val qualities = java.util.concurrent.ConcurrentLinkedQueue<String>()
 
     /** The home server: one video, its description, and a switch that takes it away. */
     private fun home() = FakeServer { request, response ->
@@ -40,6 +41,7 @@ class ReadAheadCacheTest {
                 out.close()
             }
             request.path == "/relay/media" -> {
+                qualities += request.query["quality"].orEmpty()
                 val base = request.query["base"].orEmpty()
                 val media = RemoteMedia(
                     "$base/files/42", "Episode 1", "video/x-matroska",
@@ -78,6 +80,8 @@ class ReadAheadCacheTest {
             assertTrue("downloads are tagged as prefetch", prefetched.get() >= video.size)
             assertTrue(eventually { cache.stats().readyIds.contains("42") })
             assertTrue(eventually { cache.offlineMedia("42", "http://x") != null })
+            // The cache keeps the original, so it keeps the original's description.
+            assertEquals(listOf("original"), qualities.distinct())
             cache.stop()
 
             // The server goes away: the kept copy still plays, and Play on TV
@@ -92,6 +96,20 @@ class ReadAheadCacheTest {
             assertTrue(media.metadata, media.metadata.contains(">http://192.168.0.23:8080/files/42<"))
             assertEquals("43", again.nextOf("42"))
             again.stop()
+        }
+    }
+
+    /** A held video downloads whole, and the wait falls as it arrives. */
+    @Test
+    fun holdsUntilTheRestCanArrive() {
+        home().use { server ->
+            val cache = cache(server)
+            // 5.5 MiB lasting 10 s over 1 Mbps: 1.3 × 46 s, less 10 s.
+            val first = cache.hold("42", 10.0, 1e6)
+            assertTrue("first wait $first", first in 40_000L..60_000L)
+            assertTrue(eventually { cache.stats().readyIds.contains("42") })
+            assertEquals(0L, cache.hold("42", 10.0, 1e6))
+            cache.stop()
         }
     }
 

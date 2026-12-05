@@ -104,11 +104,15 @@
     <string name="take_empty">The library is empty.</string>
     <string name="take_watched">Watched</string>
     <string name="take_ready">Ready</string>
+    <string name="take_plays_now">Plays now</string>
+    <string name="take_starts_in">Starts in %1$d min, at full quality</string>
     <string name="take_play_on_tv">Play on TV</string>
     <string name="tv_choose_title">Play “%1$s” on</string>
     <string name="tv_searching">Searching for TVs…</string>
     <string name="tv_none">No TV found. Check that the TV is on and on this Wi-Fi.</string>
     <string name="tv_search_again">Search again</string>
     <string name="tv_playing">Playing %1$s on %2$s</string>
+    <string name="tv_playing_note">Playing %1$s on %2$s. %3$s</string>
+    <string name="tv_starts_in">%1$s starts on %2$s in %3$d min: the connection home is slower than the video, so StreamBox buffers it first and it then plays to the end. To start now at a lower quality, use the bar in Library.</string>
     <string name="tv_needs_sharing">Share with the TVs on this Wi-Fi first.</string>
 </resources>

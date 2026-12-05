@@ -3,6 +3,7 @@ package io.github.jsnjack.streambox.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProtocolTest {
@@ -42,5 +43,44 @@ class ProtocolTest {
         }
         assertEquals(false, Relay.adminOnly("/ui"))
         assertEquals(false, Relay.adminOnly("/files/123"))
+    }
+
+    @Test
+    fun readsTheServersQualityChoice() {
+        val media = json.decodeFromString(
+            RemoteMedia.serializer(),
+            """{"url":"http://x/convert/720p/42","title":"Episode","mime":"video/mpeg","metadata":"","next":"",""" +
+                """"quality":"720p","note":"Playing at 720p.","bitrate":8000000,"duration":2820,"later":true}""",
+        )
+        assertEquals("720p", media.quality)
+        assertEquals("Playing at 720p.", media.note)
+        assertEquals(8e6, media.bitrate, 0.0)
+        // An older server sends neither.
+        val old = json.decodeFromString(RemoteMedia.serializer(), """{"url":"http://x/files/42","title":"Episode"}""")
+        assertEquals("", old.note)
+    }
+
+    @Test
+    fun waitsForTheBufferOnASlowLink() {
+        val episode = 47 * 60.0
+        val size = (episode * 6e6 / 8).toLong() // 6 Mbps
+        assertEquals(0L, startDelay(size, episode, 7.8e6 + 1))
+        // 1.3 times 2,115 MB over 5 Mbps is 4,399 s, less 2,820 s of playback.
+        assertEquals(1_579_200.0, startDelay(size, episode, 5e6).toDouble(), 1000.0)
+        assertEquals(0L, startDelay(size / 2, episode, 5e6))
+        assertEquals(0L, startDelay(size, episode, 0.0))
+        assertEquals(0L, startDelay(0, episode, 1e6))
+    }
+
+    @Test
+    fun tellsHowSoonAVideoPlays() {
+        val episode = 47 * 60.0
+        val size = (episode * 6e6 / 8).toLong()
+        assertEquals(Playability.Ready, Playability.of(true, 0.0, 0, 0f, 0.0))
+        assertNull("unknown duration", Playability.of(false, 0.0, size, 0f, 5e6))
+        assertNull("speed not measured", Playability.of(false, episode, size, 0f, 0.0))
+        assertEquals(Playability.Now, Playability.of(false, episode, size, 0f, 8e6))
+        assertEquals(Playability.StartsIn(27), Playability.of(false, episode, size, 0f, 5e6))
+        assertEquals(Playability.Now, Playability.of(false, episode, size, 0.5f, 5e6))
     }
 }

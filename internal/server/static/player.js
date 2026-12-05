@@ -11,12 +11,13 @@
   // Give up only after a minute without progress; until then retry with
   // backoff while the buffer lasts.
   const giveUpMs = 60000;
-  // A level needs this many times its average bitrate to play smoothly.
-  const levelMargin = 1.75, originalMargin = 1.4;
-  // Auto quality: step down when less than lowBuffer seconds are buffered
-  // and falling, or after a stall; step up after the buffer has stayed above
-  // highBuffer seconds for stableMs with speed to spare.
-  const lowBuffer = 15, highBuffer = 60, stableMs = 60000, upMargin = 1.5, settleMs = 10000;
+  // Quality changes only when the person picks one. A stall once playback
+  // has run playedBeforeStall seconds since a start or seek pauses it until
+  // rebufferFirst seconds are buffered, doubling with each stall up to
+  // rebufferMax: a slow or unsteady connection gets longer runs at full
+  // quality instead of stutter. After repeated stalls the overlay offers a
+  // lower quality.
+  const playedBeforeStall = 2, rebufferFirst = 20, rebufferMax = 240, offerLowerAfter = 2;
   // Report the video as watched to the end once it has played for 60
   // seconds, or half the last tenth of a short video, within its last tenth.
   // Seeks do not count. The server then shows a watched badge on it.
@@ -26,10 +27,12 @@
   let loading = false, playing = false, stale = false, force = false, scrubbing = false;
   let generation = 0, request = null, recovery = 0, awakeTimer, hlsScript, noticeTimer;
   let releasing = Promise.resolve();
-  let preroll = 0, level = 'original', quality = 'auto';
+  let preroll = 0, level = 'original', quality = 'original';
   let buffer = { kept: 0, encoded: 0, complete: false }, heartbeatTimer = null;
   let lastProgress = 0, lastCurrent = -1, retries = 0, retryTimer = null, mediaRecoveries = 0;
-  let sessionStarted = 0, seekedAt = 0, steppedDownAt = 0, highSince = 0, aheadSamples = [];
+  // runFrom is where playback last began after a start or seek, -1 until
+  // it has.
+  let runFrom = -1, stalls = 0, rebuffering = false, rebufferTimer = null;
   let tailPlayed = 0, lastTick = null, finished = false;
 
   function readStorage(key) {
@@ -69,9 +72,6 @@
     if (video.seekable.length) end = Math.max(end, video.seekable.end(video.seekable.length - 1));
     return Number.isFinite(end) ? end : buffer.encoded;
   }
-  function levelLabel(name) {
-    return name === 'original' ? 'Original' : name;
-  }
   function render() {
     const duration = info ? info.duration : 0;
     const at = scrubbing ? Number(timeline.value) : currentPosition();
@@ -92,7 +92,6 @@
       band.style.left = `${(100 * from) / duration}%`;
       band.style.width = `${(100 * Math.max(0, to - from)) / duration}%`;
     } else band.style.width = '0';
-    qualityMenu.options[0].textContent = quality === 'auto' && (token || direct) ? `Auto (${levelLabel(direct ? 'original' : level)})` : 'Auto';
   }
   function trackFinish() {
     if (finished || !info || !info.duration || !playing || loading) { lastTick = null; return; }
@@ -207,74 +206,49 @@
     showStatus(message, false, true);
   }
 
-  // Quality. speed() is the best known speed of the link to the server in
-  // bits per second: what hls.js measured, else what a relay reported.
-  function speed() {
-    const measured = hls && hls.bandwidthEstimate > 0 && sessionStarted && Date.now() - sessionStarted > 5000 ? hls.bandwidthEstimate : 0;
-    return measured || (info && info.speed) || 0;
-  }
   function canDirect() {
     return !!info.directType && !!video.canPlayType(info.directType);
   }
-  // chooseLevel returns the level to start at: the one the menu names, or
-  // for Auto the highest that fits the known speed. Without a measurement
-  // Auto starts with the original and steps down if it must.
-  function chooseLevel() {
-    if (quality !== 'auto') return quality;
-    const known = speed();
-    if (!known || (info.bitrate && known >= originalMargin * info.bitrate)) return 'original';
-    for (const candidate of info.levels) {
-      if (known >= levelMargin * candidate.bits && (!info.bitrate || candidate.bits < info.bitrate)) return candidate.name;
-    }
-    return info.levels.length ? info.levels[info.levels.length - 1].name : 'original';
-  }
-  function levelBits(name) {
-    if (name === 'original') return info.bitrate || 0;
-    const found = info.levels.find(candidate => candidate.name === name);
-    return found ? found.bits : 0;
-  }
-  function stepDown(reason) {
-    if (quality !== 'auto' || !info.canConvert || loading) return;
+  // lowerLevel returns the best level with a lower bitrate than the one
+  // playing, or undefined: a small original has none.
+  function lowerLevel() {
     const current = direct ? 'original' : level;
-    const names = ['original', ...info.levels.map(candidate => candidate.name)];
-    let next = names[names.indexOf(current) + 1];
-    const known = speed();
-    // Skip levels the measured speed cannot carry either.
-    while (next && known && names.indexOf(next) < names.length - 1 && known < levelMargin * levelBits(next)) next = names[names.indexOf(next) + 1];
-    if (!next) return;
-    steppedDownAt = Date.now();
-    highSince = 0;
-    aheadSamples = [];
-    notice(current === 'original' ? `Converting to ${next} for smoother playback` : `Switching to ${next}: ${reason}`);
-    startPlayback(currentPosition(), next);
+    const playing = current === 'original' ? info.bitrate : (info.levels.find(candidate => candidate.name === current) || {}).bits;
+    const found = info.levels.find(candidate => candidate.name !== current && candidate.bits < (playing || Infinity));
+    return found && found.name;
   }
-  function stepUp() {
-    const names = ['original', ...info.levels.map(candidate => candidate.name)];
-    const index = names.indexOf(level);
-    if (index <= 0) return;
-    const next = names[index - 1];
-    if (next === 'original' && !info.bitrate) return;
-    if (speed() < upMargin * levelBits(next)) return;
-    highSince = 0;
-    notice(`Switching to ${levelLabel(next)}: the connection has room`);
-    startPlayback(currentPosition(), next);
+  // rebuffer pauses a stalled video until a longer buffer has built up.
+  function rebuffer() {
+    rebuffering = true;
+    stalls++;
+    const goal = Math.min(rebufferMax, rebufferFirst * 2 ** (stalls - 1));
+    let most = 0, grewAt = Date.now();
+    video.pause();
+    clearInterval(rebufferTimer);
+    rebufferTimer = setInterval(() => {
+      if (!rebuffering || !playing) { endRebuffer(); return; }
+      const ahead = bufferedAhead();
+      if (ahead > most + 0.5) { most = ahead; grewAt = lastProgress = Date.now(); }
+      const end = offset + video.currentTime + ahead >= info.duration - 1;
+      // Go on at the goal, at the end of the video, or when the browser
+      // takes no more (its buffer is full).
+      if (ahead >= goal || end || (ahead >= 5 && Date.now() - grewAt > 8000)) {
+        endRebuffer();
+        hideStatus();
+        playMedia();
+        return;
+      }
+      showStatus(`Buffering ${Math.floor(ahead)} of ${goal} seconds, so it plays on without pausing…`, true);
+      $('lower').hidden = !(stalls >= offerLowerAfter && info.canConvert && lowerLevel());
+    }, 500);
   }
-  // watchQuality runs every two seconds during playback.
-  function watchQuality() {
-    if (!info || !playing || loading || quality !== 'auto' || Date.now() - sessionStarted < settleMs || Date.now() - seekedAt < settleMs) return;
-    const ahead = bufferedAhead();
-    const complete = buffer.complete || (direct && video.buffered.length && video.buffered.end(video.buffered.length - 1) >= video.duration - 1);
-    aheadSamples.push(ahead);
-    if (aheadSamples.length > 3) aheadSamples.shift();
-    const falling = aheadSamples.length === 3 && aheadSamples[0] > aheadSamples[1] && aheadSamples[1] > aheadSamples[2];
-    if (!complete && ahead < lowBuffer && falling) { stepDown('the connection is slower than the video'); return; }
-    if (ahead > highBuffer && !direct && Date.now() - steppedDownAt > 2 * stableMs) {
-      if (!highSince) highSince = Date.now();
-      else if (Date.now() - highSince > stableMs) stepUp();
-    } else highSince = 0;
+  function endRebuffer() {
+    rebuffering = false;
+    clearInterval(rebufferTimer);
+    $('lower').hidden = true;
   }
 
-  async function startPlayback(at = position, levelName = chooseLevel()) {
+  async function startPlayback(at = position, levelName = quality) {
     if (!info) return;
     const version = ++generation;
     if (request) request.abort();
@@ -293,8 +267,7 @@
       resetMedia();
       direct = levelName === 'original' && !force && canDirect();
       level = levelName;
-      sessionStarted = Date.now();
-      aheadSamples = [];
+      runFrom = -1;
       if (direct) {
         offset = 0;
         video.src = info.directURL;
@@ -326,7 +299,9 @@
         const retry = { maxNumRetry: 8, retryDelayMs: 500, maxRetryDelayMs: 8000 };
         hls = new Hls({
           startPosition: preroll, liveDurationInfinity: true, enableWorker: true,
-          maxBufferLength: 120, maxMaxBufferLength: 600, maxBufferSize: isTV ? 60e6 : 300e6,
+          // As far ahead as the browser's memory allows: buffer, not a lower
+          // quality, absorbs an unsteady connection.
+          maxBufferLength: isTV ? 120 : 600, maxMaxBufferLength: 600, maxBufferSize: isTV ? 60e6 : 300e6,
           backBufferLength: 90, startFragPrefetch: true,
           fragLoadPolicy: { default: { maxTimeToFirstByteMs: 15000, maxLoadTimeMs: 60000, timeoutRetry: retry, errorRetry: retry } },
           playlistLoadPolicy: { default: { maxTimeToFirstByteMs: 10000, maxLoadTimeMs: 20000, timeoutRetry: retry, errorRetry: retry } }
@@ -366,6 +341,7 @@
   }
   function pause() {
     savePosition();
+    endRebuffer();
     if (loading) {
       // Cancel a session that is still starting.
       generation++;
@@ -393,15 +369,15 @@
   }
   function toggle() {
     if (!info) return;
-    if (loading || (playing && !video.paused)) pause();
+    if (loading || rebuffering || (playing && !video.paused)) pause();
     else resume();
   }
   function seek(at) {
     if (!info || !info.duration) return;
     position = Math.max(0, Math.min(at, info.duration - 0.05));
     writeStorage(storageKey, String(position));
-    seekedAt = Date.now();
-    aheadSamples = [];
+    runFrom = -1;
+    if (rebuffering) { endRebuffer(); if (playing) playMedia(); }
     if (direct && video.readyState > 0 && !stale) {
       video.currentTime = position;
     } else if (token && !stale && video.readyState > 0) {
@@ -431,13 +407,24 @@
   $('fullscreen').addEventListener('click', fullscreen);
   $('rewind').addEventListener('click', () => seek(currentPosition() - 10));
   $('forward').addEventListener('click', () => seek(currentPosition() + 10));
+  $('lower').addEventListener('click', () => {
+    const next = lowerLevel();
+    if (!next) return;
+    endRebuffer();
+    // For this video only: the menu's choice is the one that is remembered.
+    quality = next;
+    qualityMenu.value = next;
+    stalls = 0;
+    startPlayback(currentPosition(), next);
+  });
   $('retry').addEventListener('click', () => { recovery = 0; retries = 0; mediaRecoveries = 0; if (info) startPlayback(position); else init(); });
   timeline.addEventListener('input', () => { scrubbing = true; render(); });
   timeline.addEventListener('change', () => { scrubbing = false; seek(Number(timeline.value)); });
   qualityMenu.addEventListener('change', () => {
     quality = qualityMenu.value;
     writeStorage('streambox-quality', quality);
-    const wanted = chooseLevel();
+    const wanted = quality;
+    stalls = 0;
     if ((token || direct) && !stale && wanted !== (direct ? 'original' : level)) {
       if (playing) startPlayback(currentPosition(), wanted);
       else { position = currentPosition(); stale = true; releaseStream().catch(error => console.warn('Stop playback for quality change', error)); }
@@ -466,16 +453,17 @@
     loading = false;
     retries = 0;
     lastProgress = Date.now();
+    if (runFrom < 0) runFrom = video.currentTime;
+    endRebuffer();
     hideStatus();
     awake(); render();
   });
   video.addEventListener('waiting', () => {
-    if (!playing || loading) return;
+    if (!playing || loading || rebuffering) return;
     showStatus('Buffering…', true);
-    // A stall long after a start or seek means the link cannot keep up.
-    if (Date.now() - sessionStarted > settleMs && Date.now() - seekedAt > settleMs) {
-      setTimeout(() => { if (playing && video.readyState < 3) stepDown('playback stalled'); }, 3000);
-    }
+    // A stall once playback has run means the connection is slower than
+    // the video: build up a longer buffer before going on.
+    if (runFrom >= 0 && video.currentTime - runFrom >= playedBeforeStall) rebuffer();
   });
   video.addEventListener('timeupdate', () => {
     if (video.currentTime !== lastCurrent) { lastCurrent = video.currentTime; lastProgress = Date.now(); }
@@ -541,7 +529,6 @@
     }
   });
   setInterval(() => { if (playing && !loading) savePosition(); }, 5000);
-  setInterval(watchQuality, 2000);
 
   async function init() {
     showStatus('Preparing your video…', true);

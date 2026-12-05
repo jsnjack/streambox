@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,7 +46,12 @@ const (
 	watchThreshold = 8 << 20
 	watchingFor    = 30 * time.Minute
 	preparedFor    = 5 * time.Minute
-	revalidate     = time.Minute
+	// holdHeadroom: Play on TV starts when the missing bytes would arrive
+	// this much faster than needed, so a VPN that slows down for a while
+	// does not stall the TV. The server uses the same margin
+	// (convertHeadroom).
+	holdHeadroom = 1.3
+	revalidate   = time.Minute
 	// holdLimit is how long a TV's request waits for data before it fails.
 	holdLimit = 5 * time.Minute
 	// finishedIdle: a video watched to the end leaves the cache after this
@@ -867,7 +871,7 @@ func (c *Cache) describe(id string) {
 		Title string `json:"title"`
 		Next  string `json:"next"`
 	}
-	err := c.up.call(ctx, http.MethodGet, "/relay/media?id="+url.QueryEscape(id)+"&base="+url.QueryEscape(infoBase), nil, &info)
+	err := c.up.call(ctx, http.MethodGet, mediaPath(id, infoBase, "original"), nil, &info)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e := c.files[id]
@@ -1114,6 +1118,38 @@ func (c *Cache) Prepare(ctx context.Context, id string) {
 			return
 		}
 	}
+}
+
+// Hold keeps a video downloading for a TV that will play it from the
+// start, and returns how long the TV should wait so that playback does not
+// catch up with the download: see startDelay. 0 when it can start now or
+// the wait is unknown.
+func (c *Cache) Hold(ctx context.Context, id string, duration, speed float64) time.Duration {
+	e, err := c.open(ctx, id)
+	if err != nil {
+		return 0
+	}
+	c.mu.Lock()
+	e.prepared, e.playhead, e.retryAt = time.Now(), 0, time.Time{}
+	missing := e.size - e.bytes
+	c.mu.Unlock()
+	c.kick()
+	return startDelay(missing, duration, speed)
+}
+
+// startDelay is how long playback of a video lasting duration seconds
+// should wait for its missing bytes, arriving at speed bits per second:
+// the time they take, with holdHeadroom for a VPN that varies, less the
+// duration. 0 when it is not positive or unknown.
+func startDelay(missing int64, duration, speed float64) time.Duration {
+	if missing <= 0 || duration <= 0 || speed <= 0 {
+		return 0
+	}
+	wait := float64(missing)*8*holdHeadroom/speed - duration
+	if wait <= 0 {
+		return 0
+	}
+	return time.Duration(wait * float64(time.Second))
 }
 
 // Stats returns the bytes of video in the cache and how many videos are

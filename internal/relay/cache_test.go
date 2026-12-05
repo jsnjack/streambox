@@ -218,6 +218,49 @@ func TestCacheRecordsWhatTheTVRead(t *testing.T) {
 	}
 }
 
+func TestStartDelay(t *testing.T) {
+	const episode = 47 * 60          // seconds
+	size := int64(episode * 6e6 / 8) // 6 Mbps
+	tests := []struct {
+		name    string
+		missing int64
+		speed   float64
+		want    time.Duration
+	}{
+		{"fast enough with headroom", size, 7.8e6 + 1, 0},
+		{"just slower than the video", size, 6e6, time.Duration(0.3 * episode * float64(time.Second))},
+		// 2,115 MB at 5 Mbps, 1.3 times: 4,399 s, less 2,820 s of playback.
+		{"slower still", size, 5e6, time.Duration((float64(size)*8*1.3/5e6 - episode) * float64(time.Second))},
+		{"half downloaded", size / 2, 5e6, 0},
+		{"all here", 0, 1e6, 0},
+		{"speed unknown", size, 0, 0},
+	}
+	for _, test := range tests {
+		got := startDelay(test.missing, episode, test.speed)
+		if diff := got - test.want; diff < -time.Second || diff > time.Second {
+			t.Errorf("%s: %v, want %v", test.name, got, test.want)
+		}
+	}
+}
+
+// TestCacheHolds checks that a held video downloads whole, and that the
+// wait falls as it arrives.
+func TestCacheHolds(t *testing.T) {
+	f := newFakeHome(t, map[string]int{"v1": 6 << 20})
+	cache, _ := fakeCache(t, f, 1<<30)
+	// 6 MiB lasting 10 s is 5 Mbps; 1 Mbps needs 6.5 times as long, less 10 s.
+	if wait := cache.Hold(context.Background(), "v1", 10, 1e6); wait < 50*time.Second || wait > 70*time.Second {
+		t.Errorf("first wait = %v", wait)
+	}
+	waitFor(t, "the held video to download", func() bool {
+		_, ready := cache.Stats()
+		return ready == 1
+	})
+	if wait := cache.Hold(context.Background(), "v1", 10, 1e6); wait != 0 {
+		t.Errorf("wait once downloaded = %v", wait)
+	}
+}
+
 func TestBitsetRoundTrip(t *testing.T) {
 	b := newBitset(130)
 	for _, i := range []int{0, 63, 64, 129} {

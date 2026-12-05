@@ -179,6 +179,12 @@ type Media struct {
 	// Metadata is a DIDL-Lite document describing the video, as the
 	// server's Browse returns it. Samsung TVs need it.
 	Metadata string
+	// Duration is the video's length in seconds, 0 when unknown. API.Hold
+	// works out the buffer from it.
+	Duration float64
+	// Note tells the person who pressed Play something they should know,
+	// such as why the TV gets a converted stream. Not sent to the TV.
+	Note string
 }
 
 // Play loads media on the TV and starts it. For Samsung TVs it retries a

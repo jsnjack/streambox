@@ -74,7 +74,8 @@ Converted playback uses locally bundled hls.js; no CDN or JavaScript package
 installation is needed. Playback favours smoothness over saving traffic: the
 converter runs as fast as it can until it is five minutes ahead of the player,
 then waits until the lead falls below three minutes, and the browser buffers
-up to two minutes (more when the connection allows). Buffers live in
+up to ten minutes ahead (two on a TV's browser, which has less memory).
+Buffers live in
 `~/.cache/streambox/playback` (up to 1 GiB per session, cleared when
 streambox starts); segments more than two minutes behind the player are
 deleted. Pausing keeps the session for up to 15 minutes, so resuming and
@@ -86,12 +87,14 @@ requests. One video transcode and up to two converted playback sessions may be
 active at a time, and a paused session gives up its slot when another video
 needs it. Direct browser and DLNA playback do not use these conversion slots.
 
-The quality menu offers **Auto** (the default), Original, 1080p (6 Mbps),
-720p (3 Mbps) and 480p (1.2 Mbps). Auto starts with the original file, or at
-the level that fits the speed a relay reports, and steps down when the buffer
-falls below 15 seconds and keeps falling, or after a stall; it steps back up
-after a minute with more than a minute buffered and speed to spare. Network
-errors are retried with backoff for up to a minute without progress.
+The quality menu offers **Original** (the default), 1080p (6 Mbps), 720p
+(3 Mbps) and 480p (1.2 Mbps). The player never lowers the quality by
+itself: when the connection cannot keep up, it pauses to build a longer
+buffer, 20 seconds after the first stall and twice as long after each
+further one, up to four minutes. After two stalls it also offers a
+**Lower quality** button, which goes on at the next level down from the
+same position. Network errors are retried with backoff for up to a minute
+without progress.
 
 ### Play on TV
 
@@ -159,15 +162,26 @@ played, so Recently Watched and the watched ticks stay right. Flags:
 `--iface` picks the TVs' network, `--port` the port (8080), `--name` the
 name after "via", `--cache-size 0` turns the cache off.
 
+When the VPN is slower than a video needs, it still plays at full quality,
+after a longer wait. Play on TV holds the video until the rest of it can
+download before the TV gets there: the time the rest needs at the measured
+speed, with 30% to spare, less the video's length. Meanwhile the bar shows
+**Buffering · starts in N min**, with **Play now** (the original, which may
+pause to buffer) and **Lower quality now**. Lower quality needs FFmpeg on
+the server, which converts the video to H.264 at 1080p, 720p or 480p,
+whichever fits in 70% of the measured speed; the TV can still seek in it,
+and at most two converted streams run at once. A TV playing from its own
+media app always gets the original, with the cache reading ahead of it.
+
 Relayed devices are always viewers: they cannot delete anything, and the
 relay refuses requests from outside its own network. The web UI works
 through the relay too, at the **TV browser** address: Play on TV lists the
 TVs at her flat, and a video sent that way also goes to a **▶ Play next**
 folder at the top of the relay's listing, so a TV that refuses the command
-can still play it from its media app. The web player starts at a quality
-that fits the relay's measured speed. The Away page lists the relays that
-reported in the last 10 minutes, with their speed, cache and TVs, and a
-**Disconnect** button; changing `relay_secret` revokes every pairing.
+can still play it from its media app. The web player there also plays the
+original and buffers longer when the VPN is slow. The Away page lists the
+relays that reported in the last 10 minutes, with their speed, cache and
+TVs, and a **Disconnect** button; changing `relay_secret` revokes every pairing.
 
 #### On an Android phone or tablet
 
@@ -183,6 +197,9 @@ the StreamBox app** to pair. At her flat, with the VPN up:
 - **Library** is the web UI through the relay, with Play on TV.
 - **Take with you**: tick episodes to keep on the device. They download at
   once (at full speed at home) and play on her TV even with the VPN down.
+  While sharing, each episode says whether it is **Ready** (on the device),
+  **Plays now**, or **Starts in N min, at full quality**: the wait Play on
+  TV would hold it for.
 
 Building it, its permissions and its tests: [android/README.md](android/README.md).
 

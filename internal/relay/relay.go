@@ -134,7 +134,7 @@ func New(cfg Config) (*Relay, error) {
 		}
 		return []*net.Interface{r.network.Interface}
 	}}
-	r.tv = &renderer.API{Finder: r.finder, Library: remoteLibrary{r.up}, Port: cfg.Port, Prepare: r.prepare}
+	r.tv = &renderer.API{Finder: r.finder, Library: remoteLibrary{r.up}, Port: cfg.Port, Prepare: r.prepare, Hold: r.hold}
 	if cfg.CacheDir != "" {
 		cache, err := newCache(cfg.CacheDir, cfg.CacheSize, r.up)
 		if err != nil {
@@ -518,6 +518,15 @@ func (r *Relay) prepare(ctx context.Context, id string) {
 	}
 }
 
+// hold is Play on TV's buffer: the cache downloads the original, and the
+// TV waits until the rest can arrive before playback reaches it.
+func (r *Relay) hold(ctx context.Context, id string, media renderer.Media) time.Duration {
+	if r.cache == nil {
+		return 0
+	}
+	return r.cache.Hold(ctx, id, media.Duration, r.up.Speed())
+}
+
 // noteClient remembers a device that used the relay and says when one
 // arrives.
 func (r *Relay) noteClient(addr netip.Addr, userAgent string) {
@@ -623,31 +632,46 @@ func linkSummary(latency, speed float64) string {
 type remoteLibrary struct{ up *upstream }
 
 type remoteMedia struct {
-	URL      string `json:"url"`
-	Title    string `json:"title"`
-	MIMEType string `json:"mime"`
-	Metadata string `json:"metadata"`
-	Next     string `json:"next"`
+	URL      string  `json:"url"`
+	Title    string  `json:"title"`
+	MIMEType string  `json:"mime"`
+	Metadata string  `json:"metadata"`
+	Next     string  `json:"next"`
+	Note     string  `json:"note"`
+	Duration float64 `json:"duration"`
 }
 
-func (l remoteLibrary) describe(ctx context.Context, id, base string) (remoteMedia, error) {
+// describe asks the server about a video. quality is "" for the original
+// with its duration, renderer.QualityLower for a converted stream that fits
+// this relay's link, or "original" for the original without probing it.
+func (l remoteLibrary) describe(ctx context.Context, id, base, quality string) (remoteMedia, error) {
 	var media remoteMedia
-	err := l.up.call(ctx, http.MethodGet, "/relay/media?id="+url.QueryEscape(id)+"&base="+url.QueryEscape(base), nil, &media)
+	err := l.up.call(ctx, http.MethodGet, mediaPath(id, base, quality), nil, &media)
 	if errors.Is(err, errNotFound) {
 		return media, renderer.ErrUnknownVideo
 	}
 	return media, err
 }
 
-func (l remoteLibrary) Media(ctx context.Context, id, base string) (renderer.Media, error) {
-	media, err := l.describe(ctx, id, base)
+func (l remoteLibrary) Media(ctx context.Context, id, base, quality string) (renderer.Media, error) {
+	media, err := l.describe(ctx, id, base, quality)
 	if err != nil {
 		return renderer.Media{}, err
 	}
-	return renderer.Media{URL: media.URL, Title: media.Title, MIMEType: media.MIMEType, Metadata: media.Metadata}, nil
+	return renderer.Media{URL: media.URL, Title: media.Title, MIMEType: media.MIMEType, Metadata: media.Metadata,
+		Duration: media.Duration, Note: media.Note}, nil
 }
 
 func (l remoteLibrary) Next(ctx context.Context, id string) (string, error) {
-	media, err := l.describe(ctx, id, infoBase)
+	media, err := l.describe(ctx, id, infoBase, "original")
 	return media.Next, err
+}
+
+// mediaPath is the /relay/media request for a video.
+func mediaPath(id, base, quality string) string {
+	path := "/relay/media?id=" + url.QueryEscape(id) + "&base=" + url.QueryEscape(base)
+	if quality != "" {
+		path += "&quality=" + url.QueryEscape(quality)
+	}
+	return path
 }

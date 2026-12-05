@@ -103,7 +103,10 @@ class Relay(private val config: RelayConfig) {
     // TVs fetch videos from this device's address on their network: the
     // route towards them may lead into a VPN that takes all traffic.
     val tv = TvApi(finder, Controller(local), RemoteLibrary(upstream, cache), { port }, ::prepare,
-        localAddress = { host -> config.network?.address?.hostAddress ?: TvApi.routeAddress(host) })
+        localAddress = { host -> config.network?.address?.hostAddress ?: TvApi.routeAddress(host) },
+        // Play on TV's buffer: the cache downloads the original, and the TV
+        // waits until the rest can arrive before playback reaches it.
+        hold = { id, media -> cache?.hold(id, media.duration, upstream.speed) ?: 0L })
     private val server = HttpServer(threads, ::handle)
     private var announcer: SsdpAnnouncer? = null
     private val updateID = AtomicLong(0)
@@ -426,19 +429,19 @@ class Relay(private val config: RelayConfig) {
 
     /** The server's library, and the cached videos while the server does not answer. */
     private class RemoteLibrary(private val upstream: Upstream, private val cache: ReadAheadCache?) : TvLibrary {
-        override fun media(id: String, base: String): Media {
+        override fun media(id: String, base: String, quality: String): Media {
             val media = try {
-                upstream.media(id, base)
+                upstream.media(id, base, quality)
             } catch (e: NotFoundException) {
                 throw e
             } catch (e: IOException) {
                 return cache?.offlineMedia(id, base) ?: throw e
             }
-            return Media(media.url, media.title, media.mime, media.metadata)
+            return Media(media.url, media.title, media.mime, media.metadata, media.note, media.duration)
         }
 
         override fun next(id: String): String = try {
-            upstream.media(id, INFO_BASE).next
+            upstream.media(id, INFO_BASE, quality = "original").next
         } catch (e: IOException) {
             if (e is NotFoundException) throw e
             cache?.nextOf(id).orEmpty()

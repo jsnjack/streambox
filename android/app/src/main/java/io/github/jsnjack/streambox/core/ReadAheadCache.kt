@@ -32,6 +32,13 @@ private const val WORKERS = 4
 private const val WATCH_THRESHOLD = 8L shl 20
 private const val WATCHING_MS = 30 * 60_000L
 private const val PREPARED_MS = 5 * 60_000L
+
+/**
+ * Play on TV starts when the missing bytes would arrive this much faster than
+ * needed, so a VPN that slows down for a while does not stall the TV. The
+ * server and the Go relay use the same margin.
+ */
+private const val HOLD_HEADROOM = 1.3
 private const val REVALIDATE_MS = 60_000L
 private const val HOLD_MS = 5 * 60_000L
 private const val FINISHED_IDLE_MS = 30 * 60_000L
@@ -533,7 +540,8 @@ class ReadAheadCache(
     }
 
     private fun describe(id: String) {
-        val media = runCatching { upstream.media(id, INFO_BASE) }
+        // The cache keeps the original, so it keeps the original's description.
+        val media = runCatching { upstream.media(id, INFO_BASE, quality = "original") }
         lock.withLock {
             val entry = files[id] ?: return
             media.onSuccess {
@@ -669,6 +677,24 @@ class ReadAheadCache(
         }
     }
 
+    /**
+     * Keeps a video downloading for a TV that will play it from the start,
+     * and returns how many milliseconds the TV should wait so that playback
+     * does not catch up with the download ([startDelay]); 0 when it can
+     * start now or that is unknown.
+     */
+    fun hold(id: String, durationSeconds: Double, speed: Double): Long {
+        val entry = runCatching { open(id) }.getOrNull() ?: return 0
+        val missing = lock.withLock {
+            entry.prepared = System.currentTimeMillis()
+            entry.playhead = 0
+            entry.retryAt = 0
+            work.signalAll()
+            entry.size - entry.bytes
+        }
+        return startDelay(missing, durationSeconds, speed)
+    }
+
     fun takePlayed(): List<PlayedEvent> = lock.withLock {
         val events = played
         played = ArrayList()
@@ -761,4 +787,16 @@ class ReadAheadCache(
             return if (first <= last && last < total) Triple(first, last, total) else null
         }
     }
+}
+
+/**
+ * How many milliseconds playback of a video lasting [durationSeconds]
+ * should wait for its [missing] bytes, arriving at [speed] bits per second:
+ * the time they take, with [HOLD_HEADROOM] for a VPN that varies, less the
+ * duration. 0 when that is not positive or unknown.
+ */
+fun startDelay(missing: Long, durationSeconds: Double, speed: Double): Long {
+    if (missing <= 0 || durationSeconds <= 0 || speed <= 0) return 0
+    val wait = missing * 8.0 * HOLD_HEADROOM / speed - durationSeconds
+    return if (wait > 0) (wait * 1000).toLong() else 0
 }

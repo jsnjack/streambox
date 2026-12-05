@@ -245,11 +245,15 @@ func TestParseClock(t *testing.T) {
 // fakeLibrary has videos 1, 2 and 3 in order.
 type fakeLibrary struct{}
 
-func (fakeLibrary) Media(_ context.Context, id, base string) (Media, error) {
+func (fakeLibrary) Media(_ context.Context, id, base, quality string) (Media, error) {
 	if id < "1" || id > "3" {
 		return Media{}, ErrUnknownVideo
 	}
-	return Media{URL: base + "/files/" + id, Title: "Episode " + id, MIMEType: "video/mp4", Metadata: "<DIDL-Lite/>"}, nil
+	if quality == QualityLower {
+		return Media{URL: base + "/convert/720p/" + id, Title: "Episode " + id, MIMEType: "video/mpeg", Metadata: "<DIDL-Lite/>",
+			Duration: 2820, Note: "Playing at 720p."}, nil
+	}
+	return Media{URL: base + "/files/" + id, Title: "Episode " + id, MIMEType: "video/mp4", Metadata: "<DIDL-Lite/>", Duration: 2820}, nil
 }
 
 func (fakeLibrary) Next(_ context.Context, id string) (string, error) {
@@ -305,6 +309,92 @@ func TestAPIPlaysTheNextEpisode(t *testing.T) {
 	}
 	if s := api.Sessions(); len(s) != 0 {
 		t.Errorf("sessions after stop = %+v", s)
+	}
+}
+
+// On a slow link Play on TV buffers the original: the TV starts once the
+// wait Hold gives is over, or at once when asked to.
+func TestAPIBuffersBeforePlaying(t *testing.T) {
+	tv, server := newFakeTV(t, "LG Electronics")
+	device := describe(t, server)
+	api := newTestAPI(t, server, device)
+	var mu sync.Mutex
+	wait := 10 * time.Minute
+	api.Hold = func(_ context.Context, id string, media Media) time.Duration {
+		mu.Lock()
+		defer mu.Unlock()
+		if media.Duration != 2820 {
+			t.Errorf("Hold got %+v, without the duration", media)
+		}
+		return wait
+	}
+	setWait := func(d time.Duration) { mu.Lock(); wait = d; mu.Unlock() }
+
+	w := post(t, api, "/ui/tv/play", map[string]any{"tv": device.ID, "id": "1", "next": true})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"startsIn":600`) {
+		t.Fatalf("play = %d %s", w.Code, w.Body.String())
+	}
+	if _, _, uri := tv.snapshot(); uri != "" {
+		t.Fatalf("the TV got %q before the buffer", uri)
+	}
+	if s := api.Sessions(); len(s) != 1 || s[0].State != "BUFFERING" || s[0].StartsIn < 590 || s[0].Duration != 2820 {
+		t.Fatalf("sessions = %+v", s)
+	}
+	if w := post(t, api, "/ui/tv/control", map[string]any{"tv": device.ID, "action": "pause"}); w.Code != http.StatusConflict {
+		t.Errorf("pause while buffering = %d", w.Code)
+	}
+	// The download goes faster than expected: the wait shrinks, then ends.
+	setWait(3 * time.Minute)
+	waitFor(t, func() bool { s := api.Sessions(); return len(s) == 1 && s[0].StartsIn < 200 })
+	setWait(10 * time.Second)
+	waitFor(t, func() bool { _, _, uri := tv.snapshot(); return uri == "http://192.168.0.23:8080/files/1" })
+	waitFor(t, func() bool { s := api.Sessions(); return len(s) == 1 && s[0].State != "BUFFERING" })
+	if w := post(t, api, "/ui/tv/control", map[string]any{"tv": device.ID, "action": "lower"}); w.Code != http.StatusConflict {
+		t.Errorf("lower after the start = %d", w.Code)
+	}
+
+	// Lower quality now ends a wait with a converted stream.
+	setWait(10 * time.Minute)
+	if w := post(t, api, "/ui/tv/play", map[string]any{"tv": device.ID, "id": "2"}); w.Code != http.StatusOK {
+		t.Fatalf("play 2 = %d", w.Code)
+	}
+	w = post(t, api, "/ui/tv/control", map[string]any{"tv": device.ID, "action": "lower"})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Playing at 720p.") {
+		t.Fatalf("lower = %d %s", w.Code, w.Body.String())
+	}
+	if _, _, uri := tv.snapshot(); uri != "http://192.168.0.23:8080/convert/720p/2" {
+		t.Errorf("uri after lower = %q", uri)
+	}
+
+	// Play now starts the original at once; stop while waiting only ends
+	// the wait.
+	if w := post(t, api, "/ui/tv/play", map[string]any{"tv": device.ID, "id": "3"}); w.Code != http.StatusOK {
+		t.Fatalf("play 3 = %d", w.Code)
+	}
+	if w := post(t, api, "/ui/tv/control", map[string]any{"tv": device.ID, "action": "start"}); w.Code != http.StatusOK {
+		t.Fatalf("start = %d %s", w.Code, w.Body.String())
+	}
+	if _, _, uri := tv.snapshot(); uri != "http://192.168.0.23:8080/files/3" {
+		t.Errorf("uri after start = %q", uri)
+	}
+	if w := post(t, api, "/ui/tv/play", map[string]any{"tv": device.ID, "id": "1", "quality": "lower"}); w.Code != http.StatusOK ||
+		!strings.Contains(w.Body.String(), `"note":"Playing at 720p."`) {
+		t.Fatalf("play at a lower quality = %d %s", w.Code, w.Body.String())
+	}
+	if _, _, uri := tv.snapshot(); uri != "http://192.168.0.23:8080/convert/720p/1" {
+		t.Errorf("uri after asking for a lower quality = %q", uri)
+	}
+	if w := post(t, api, "/ui/tv/play", map[string]any{"tv": device.ID, "id": "2"}); w.Code != http.StatusOK {
+		t.Fatalf("play 2 again = %d", w.Code)
+	}
+	if w := post(t, api, "/ui/tv/control", map[string]any{"tv": device.ID, "action": "stop"}); w.Code != http.StatusOK {
+		t.Fatalf("stop = %d", w.Code)
+	}
+	if s := api.Sessions(); len(s) != 0 {
+		t.Errorf("sessions after stopping the wait = %+v", s)
+	}
+	if _, _, uri := tv.snapshot(); uri != "http://192.168.0.23:8080/convert/720p/1" {
+		t.Errorf("stopping the wait changed the TV: %q", uri)
 	}
 }
 

@@ -48,6 +48,7 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.URI
+import kotlin.math.ceil
 
 /** Whether the home server answers this device. */
 data class ServerCheck(
@@ -265,9 +266,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         tvChoice.update { it?.copy(searching = true, failure = null) }
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val title = relay.tv.play(device, choice.video.id, true)
+                val played = relay.tv.play(device, choice.video.id, true)
+                val media = played.media
                 tvChoice.value = null
-                say(R.string.tv_playing, title, device.name)
+                when {
+                    played.startsInMs > 0 -> say(R.string.tv_starts_in, media.title, device.name, ceil(played.startsInMs / 60_000.0).toInt())
+                    media.note.isEmpty() -> say(R.string.tv_playing, media.title, device.name)
+                    else -> say(R.string.tv_playing_note, media.title, device.name, media.note)
+                }
             } catch (e: Exception) {
                 tvChoice.update { it?.copy(searching = false, failure = TvApi.explain(device, e).second) }
             }

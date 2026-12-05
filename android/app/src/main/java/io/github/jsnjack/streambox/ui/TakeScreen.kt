@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.github.jsnjack.streambox.R
 import io.github.jsnjack.streambox.core.LibraryVideo
+import io.github.jsnjack.streambox.core.Playability
 import io.github.jsnjack.streambox.platform.Mode
 import io.github.jsnjack.streambox.platform.formatSize
 
@@ -88,11 +89,15 @@ fun TakeScreen(model: AppViewModel, modifier: Modifier = Modifier) {
                 }
             }
             items(inFolder, key = { it.id }) { video ->
+                val ready = status?.readyIds?.contains(video.id) == true
+                val progress = status?.progress?.get(video.id)
                 VideoRow(
                     video = video,
                     kept = video.id in settings.pinned,
-                    ready = status?.readyIds?.contains(video.id) == true,
-                    progress = status?.progress?.get(video.id),
+                    ready = ready,
+                    progress = progress,
+                    // Only while sharing: that is when the relay knows the link's speed.
+                    playability = if (canPlay) Playability.of(ready, video.duration, video.size, progress ?: 0f, status?.speed ?: 0.0) else null,
                     canPlay = canPlay,
                     onKeep = { model.setPinned(video.id, it) },
                     onPlay = { model.chooseTv(video) },
@@ -110,6 +115,7 @@ private fun VideoRow(
     kept: Boolean,
     ready: Boolean,
     progress: Float?,
+    playability: Playability?,
     canPlay: Boolean,
     onKeep: (Boolean) -> Unit,
     onPlay: () -> Unit,
@@ -122,7 +128,11 @@ private fun VideoRow(
                 if (video.episode.isNotEmpty()) add(video.episode)
                 if (video.size > 0) add(formatSize(video.size))
                 if (video.watched) add(stringResource(R.string.take_watched))
-                if (ready) add(stringResource(R.string.take_ready))
+                when {
+                    ready -> add(stringResource(R.string.take_ready))
+                    playability == Playability.Now -> add(stringResource(R.string.take_plays_now))
+                    playability is Playability.StartsIn -> add(stringResource(R.string.take_starts_in, playability.minutes))
+                }
             }
             Text(details.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             if (kept && !ready && progress != null) {

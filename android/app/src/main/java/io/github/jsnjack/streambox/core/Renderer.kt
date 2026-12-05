@@ -86,8 +86,11 @@ fun parseDescription(xml: String, location: String): Device {
 /** What a TV is doing. Times in seconds. */
 data class TvStatus(val state: String, val uri: String = "", val position: Double = 0.0, val duration: Double = 0.0)
 
-/** A video to play on a TV. */
-data class Media(val url: String, val title: String, val mimeType: String, val metadata: String)
+/**
+ * A video for a TV. [note] is for the person who pressed Play, never sent to
+ * the TV; [duration] in seconds, 0 when unknown, sets the buffer to wait for.
+ */
+data class Media(val url: String, val title: String, val mimeType: String, val metadata: String, val note: String = "", val duration: Double = 0.0)
 
 /** Sends commands to TVs. */
 class Controller(private val client: HttpClient, private val retryWaitMs: Long = 500) {

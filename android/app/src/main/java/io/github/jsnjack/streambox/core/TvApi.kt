@@ -15,9 +15,17 @@ import java.util.concurrent.TimeUnit
 // renderer.API, so the web UI's tv.js works through the Android relay:
 //
 //   GET  /ui/tv          the TVs found ({"tvs":[…],"searching":bool}); ?refresh=1 searches again
-//   POST /ui/tv/play     {"tv":id,"id":video,"next":bool} loads and plays a video
-//   POST /ui/tv/control  {"tv":id,"action":"pause|resume|stop|seek|volume|next","value":n}
+//   POST /ui/tv/play     {"tv":id,"id":video,"next":bool,"quality":""|"lower"} loads and plays a video
+//   POST /ui/tv/control  {"tv":id,"action":"pause|resume|stop|seek|volume|next|start|lower","value":n}
 //   GET  /ui/tv/status   what each TV playing a video from here is doing
+//
+// On a VPN slower than the video, Play on TV buffers the original: the
+// session shows BUFFERING with startsIn seconds, and starts the TV when the
+// read-ahead cache is far enough ahead. start (play now) and lower (play a
+// converted stream now) end the wait early.
+
+/** Asks [TvLibrary.media] for a converted stream that fits the link, instead of waiting for the buffer. */
+const val QUALITY_LOWER = "lower"
 
 private const val START_GRACE_MS = 20_000L
 private const val END_MARGIN = 30.0
@@ -25,10 +33,20 @@ private const val STOPPED_LINGER_MS = 10_000L
 private const val UNREACHABLE_MS = 30_000L
 private const val VOLUME_EVERY = 5
 
+/** Shorter buffer waits are left to prepare, which waits up to 15 s for the first bytes anyway. */
+internal const val HOLD_MINIMUM_MS = 15_000L
+
+/** A session waiting for the buffer checks it on every this many polls. */
+private const val HOLD_EVERY = 5
+
 /** The library side of Play on TV: the server, through the relay. */
 interface TvLibrary {
-    /** Describes a video with its links under [base]; throws [NotFoundException]. */
-    fun media(id: String, base: String): Media
+    /**
+     * Describes a video with its links under [base]: the original for
+     * [quality] "", or for [QUALITY_LOWER] a converted stream that fits the
+     * link. Throws [NotFoundException].
+     */
+    fun media(id: String, base: String, quality: String = ""): Media
 
     /** The video to play after [id], or "" for none. */
     fun next(id: String): String
@@ -53,13 +71,15 @@ data class SessionView(
     val volume: Int,
     val next: Boolean,
     val message: String? = null,
+    /** While [state] is BUFFERING: seconds until the TV starts. */
+    val startsIn: Double? = null,
 )
 
 @Serializable
 private data class SessionList(val sessions: List<SessionView>)
 
 @Serializable
-private data class PlayRequest(val tv: String = "", val id: String = "", val next: Boolean = false)
+private data class PlayRequest(val tv: String = "", val id: String = "", val next: Boolean = false, val quality: String = "")
 
 @Serializable
 private data class ControlRequest(val tv: String = "", val action: String = "", val value: Double = 0.0)
@@ -68,7 +88,13 @@ private data class ControlRequest(val tv: String = "", val action: String = "", 
 data class Failure(val error: String, val hint: String? = null)
 
 @Serializable
-private data class PlayAnswer(val title: String)
+private data class PlayAnswer(val title: String, val note: String = "", val startsIn: Double? = null)
+
+/** What Play on TV did: [media] is playing, or starts in [startsInMs] once buffered. */
+data class Played(val media: Media, val startsInMs: Long)
+
+/** Thrown when a wait that is already over is asked to end. */
+class NotHoldingException : IOException("the video is no longer waiting to start")
 
 class TvApi(
     val finder: Finder,
@@ -79,13 +105,27 @@ class TvApi(
     private val prepare: (String) -> Unit = {},
     private val localAddress: (String) -> String = ::routeAddress,
     private val pollMs: Long = 1000,
+    /**
+     * Keeps a video downloading for a TV about to play it, and returns how
+     * many milliseconds the TV should wait so that playback does not catch
+     * up with the download (0: at once). The relay asks its read-ahead cache.
+     */
+    private val hold: (String, Media) -> Long = { _, _ -> 0L },
 ) {
     private class Session(
         val device: Device,
         @Volatile var id: String,
-        @Volatile var title: String,
+        @Volatile var media: Media,
         @Volatile var next: Boolean,
     ) {
+        val title get() = media.title
+
+        /** Waiting for the buffer before sending [media]; claimed under the session's lock. */
+        @Volatile var holding = false
+        @Volatile var startAt = 0L
+
+        /** The TV refused the video after the wait. */
+        @Volatile var failed = false
         @Volatile var status = TvStatus("TRANSITIONING")
         @Volatile var volume = -1
         @Volatile var message: String? = null
@@ -131,17 +171,30 @@ class TvApi(
         reply(response, 200, TvList.serializer(), TvList(tvs, finder.searching))
     }
 
-    /** Plays a video on a TV and follows it, as the web UI's Play on TV does; returns its title. */
-    fun play(device: Device, id: String, next: Boolean): String {
-        val title = send(device, id)
-        startSession(device, id, title, next)
-        return title
+    /**
+     * Plays a video on a TV and follows it there, as the web UI's Play on
+     * TV does. With [quality] "" a video that must buffer first waits for
+     * it: then [Played.startsInMs] says how long.
+     */
+    fun play(device: Device, id: String, next: Boolean, quality: String = ""): Played {
+        val media = describe(device, id, quality)
+        if (quality.isEmpty()) {
+            val wait = holdFor(id, media)
+            if (wait > 0) {
+                startSession(device, id, media, next, wait)
+                Log.info("relay: buffering ${media.title} for ${device.name}, starts in ${wait / 1000} s")
+                return Played(media, wait)
+            }
+        }
+        send(device, id, media)
+        startSession(device, id, media, next, 0)
+        return Played(media, 0)
     }
 
     private fun play(request: ServerRequest, response: ServerResponse) {
         if (!method(request, response, "POST")) return
         val body = runCatching { json.decodeFromString(PlayRequest.serializer(), String(request.readBody(4096))) }.getOrNull()
-        if (body == null) {
+        if (body == null || body.quality !in setOf("", QUALITY_LOWER)) {
             reply(response, 400, Failure.serializer(), Failure("invalid request"))
             return
         }
@@ -151,8 +204,9 @@ class TvApi(
             return
         }
         try {
-            val title = play(device, body.id, body.next)
-            reply(response, 200, PlayAnswer.serializer(), PlayAnswer(title))
+            val played = play(device, body.id, body.next, body.quality)
+            val startsIn = if (played.startsInMs > 0) played.startsInMs / 1000.0 else null
+            reply(response, 200, PlayAnswer.serializer(), PlayAnswer(played.media.title, played.media.note, startsIn))
         } catch (e: Exception) {
             Log.warn("relay: play on ${device.name}: ${e.message}")
             val (status, failure) = explain(device, e)
@@ -160,19 +214,28 @@ class TvApi(
         }
     }
 
-    /** Sends one video to a TV and returns its title. */
-    fun send(device: Device, id: String): String {
+    /** Describes a video with links the TV can reach. */
+    private fun describe(device: Device, id: String, quality: String): Media {
         val host = device.host.ifEmpty { throw IOException("the TV has no address") }
-        val base = "http://${localAddress(host)}:${port()}"
-        val media = library.media(id, base)
-        prepare(id)
-        control.play(device, media)
-        Log.info("relay: playing ${media.title} on ${device.name}")
-        return media.title
+        return library.media(id, "http://${localAddress(host)}:${port()}", quality)
     }
 
-    private fun startSession(device: Device, id: String, title: String, next: Boolean) {
-        val session = Session(device, id, title, next)
+    /** How long a TV should wait for a video to buffer, or 0 to start now. */
+    private fun holdFor(id: String, media: Media): Long = hold(id, media).takeIf { it >= HOLD_MINIMUM_MS } ?: 0L
+
+    /** Gets a video's first bytes ready and plays it on the TV. */
+    private fun send(device: Device, id: String, media: Media) {
+        prepare(id)
+        control.play(device, media)
+        Log.info("relay: playing ${media.title} on ${device.name}" + if (media.note.isEmpty()) "" else ": ${media.note}")
+    }
+
+    private fun startSession(device: Device, id: String, media: Media, next: Boolean, waitMs: Long) {
+        val session = Session(device, id, media, next)
+        if (waitMs > 0) {
+            session.holding = true
+            session.startAt = System.currentTimeMillis() + waitMs
+        }
         synchronized(sessions) {
             sessions.put(device.id, session)?.task?.cancel(false)
             session.task = scheduler.scheduleWithFixedDelay({ follow(session) }, pollMs, pollMs, TimeUnit.MILLISECONDS)
@@ -189,6 +252,14 @@ class TvApi(
     /** Polls the TV, and plays the next video when one ends and the session asks for it. */
     private fun follow(session: Session) {
         val polls = session.polls++
+        if (session.failed) {
+            if (System.currentTimeMillis() - session.stopped > STOPPED_LINGER_MS) end(session)
+            return
+        }
+        if (session.holding) {
+            if (polls % HOLD_EVERY == 0) waitForBuffer(session)
+            return
+        }
         val status = try {
             control.status(session.device)
         } catch (e: Exception) {
@@ -220,16 +291,68 @@ class TvApi(
         if (ended || gone) end(session)
     }
 
+    /** Asks the cache again, and starts the TV once the wait is over. */
+    private fun waitForBuffer(session: Session) {
+        val wait = holdFor(session.id, session.media)
+        if (wait > 0) {
+            session.startAt = System.currentTimeMillis() + wait
+            return
+        }
+        try {
+            startHeld(session, "")
+        } catch (e: NotHoldingException) {
+            // Started from the web UI or the app meanwhile.
+        } catch (e: Exception) {
+            Log.warn("relay: play on ${session.device.name} after buffering: ${e.message}")
+            val (_, failure) = explain(session.device, e)
+            session.holding = false
+            session.message = listOfNotNull(failure.error, failure.hint).joinToString(" ")
+            session.status = TvStatus("STOPPED")
+            session.stopped = System.currentTimeMillis()
+            session.failed = true
+        }
+    }
+
+    /** Ends a session's wait: sends the held video, or with [quality] a converted one. On failure it waits on. */
+    private fun startHeld(session: Session, quality: String): Media {
+        synchronized(session) {
+            if (!session.holding) throw NotHoldingException()
+            session.holding = false
+        }
+        try {
+            val media = if (quality.isEmpty()) session.media else describe(session.device, session.id, quality)
+            send(session.device, session.id, media)
+            session.media = media
+            session.started = System.currentTimeMillis()
+            session.stopped = 0
+            session.status = TvStatus("TRANSITIONING")
+            return media
+        } catch (e: Exception) {
+            session.holding = true
+            throw e
+        }
+    }
+
+    /** Sends the next episode, or holds it while it buffers; false when the session ends. */
     private fun playNext(session: Session): Boolean {
         val nextId = runCatching { library.next(session.id) }.getOrNull().orEmpty()
         if (nextId.isEmpty()) return false
         return try {
-            val title = send(session.device, nextId)
+            val media = describe(session.device, nextId, "")
+            val wait = holdFor(nextId, media)
             session.id = nextId
-            session.title = title
-            session.started = System.currentTimeMillis()
+            session.media = media
             session.status = TvStatus("TRANSITIONING")
             session.stopped = 0
+            session.message = null
+            if (wait > 0) {
+                session.startAt = System.currentTimeMillis() + wait
+                session.holding = true
+                Log.info("relay: buffering the next episode, ${media.title}, starts in ${wait / 1000} s")
+                return true
+            }
+            send(session.device, nextId, media)
+            session.started = System.currentTimeMillis()
             true
         } catch (e: Exception) {
             Log.warn("relay: next episode on ${session.device.name}: ${e.message}")
@@ -238,9 +361,15 @@ class TvApi(
     }
 
     fun sessions(): List<SessionView> = synchronized(sessions) {
+        val now = System.currentTimeMillis()
         sessions.values.map {
-            SessionView(it.device.id, it.device.name, it.device.samsung, it.id, it.title, it.status.state,
-                it.status.position, it.status.duration, it.volume, it.next, it.message)
+            if (it.holding) {
+                SessionView(it.device.id, it.device.name, it.device.samsung, it.id, it.title, "BUFFERING",
+                    0.0, it.media.duration, it.volume, it.next, it.message, maxOf(0L, it.startAt - now) / 1000.0)
+            } else {
+                SessionView(it.device.id, it.device.name, it.device.samsung, it.id, it.title, it.status.state,
+                    it.status.position, it.status.duration, it.volume, it.next, it.message)
+            }
         }
     }
 
@@ -255,6 +384,32 @@ class TvApi(
         val device = session?.device ?: finder.get(body.tv)
         if (device == null) {
             reply(response, 404, Failure.serializer(), Failure("That TV is no longer on the network."))
+            return
+        }
+        if (session != null && session.holding && body.action !in setOf("start", "lower", "next")) {
+            // Nothing of ours plays on the TV yet: stop only ends the wait.
+            if (body.action == "stop") {
+                end(session)
+                response.send(200, "{}".toByteArray(), "application/json")
+            } else {
+                reply(response, 409, Failure.serializer(), Failure("The video has not started yet."))
+            }
+            return
+        }
+        if (body.action == "start" || body.action == "lower") {
+            if (session == null) {
+                reply(response, 409, Failure.serializer(), Failure("The video is no longer waiting to start."))
+                return
+            }
+            try {
+                val media = startHeld(session, if (body.action == "lower") QUALITY_LOWER else "")
+                reply(response, 200, PlayAnswer.serializer(), PlayAnswer(media.title, media.note))
+            } catch (e: NotHoldingException) {
+                reply(response, 409, Failure.serializer(), Failure("The video has already started."))
+            } catch (e: Exception) {
+                val (status, failure) = explain(device, e)
+                reply(response, status, Failure.serializer(), failure)
+            }
             return
         }
         try {

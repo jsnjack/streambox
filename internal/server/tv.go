@@ -12,18 +12,21 @@ type tvLibrary struct{ s *Server }
 
 // Media returns a video with links under base, described the way Browse
 // describes it, because Samsung TVs check the description against what
-// they accept when browsing.
-func (l tvLibrary) Media(_ context.Context, id, base string) (renderer.Media, error) {
+// they accept when browsing. At home the original always fits, so it
+// ignores quality; a relay asks /relay/media instead.
+func (l tvLibrary) Media(_ context.Context, id, base, _ string) (renderer.Media, error) {
 	obj, ok := l.s.cfg.Library.Get(id)
 	item, isItem := obj.(*media.Item)
 	if !ok || !isItem {
 		return renderer.Media{}, renderer.ErrUnknownVideo
 	}
+	info, _ := l.s.playback.cached(item.Path)
 	return renderer.Media{
 		URL:      base + "/files/" + item.ID,
 		Title:    item.Title,
 		MIMEType: item.MIMEType,
 		Metadata: l.s.buildDIDL(didlView{base: base}, []media.Object{item}, item.ParentID),
+		Duration: info.Duration,
 	}, nil
 }
 

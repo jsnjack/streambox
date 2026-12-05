@@ -376,7 +376,16 @@ func (s *Server) serveSpeedTest(w http.ResponseWriter, r *http.Request) {
 }
 
 // serveRelayMedia describes a video for the relay's Play on TV, with links
-// under the relay's own address (?base=).
+// under the relay's own address (?base=). ?quality= says which stream:
+//
+//   - "" (Play on TV): the original, with its duration, so the relay can
+//     work out how long to buffer before the TV starts;
+//   - "lower": converted to the best level the relay's link carries
+//     (convertLevelFor), only when the person pressing Play asks for it;
+//   - a level name: converted to that level;
+//   - "original": the original, without probing it (the relay's cache).
+//
+// The reply names the quality it chose, and why in note.
 func (s *Server) serveRelayMedia(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.relayAuth(w, r); !ok {
 		return
@@ -386,19 +395,63 @@ func (s *Server) serveRelayMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "base must be http://host:port", http.StatusBadRequest)
 		return
 	}
-	id := r.URL.Query().Get("id")
-	video, err := tvLibrary{s}.Media(r.Context(), id, "http://"+base.Host)
+	id, quality := r.URL.Query().Get("id"), r.URL.Query().Get("quality")
+	level, convert := playbackLevel{}, false
+	switch quality {
+	case "", "original", qualityLower:
+	default:
+		if level, convert = findPlaybackLevel(quality); !convert {
+			http.Error(w, "unknown quality", http.StatusBadRequest)
+			return
+		}
+	}
+	prefix := "http://" + base.Host
+	video, err := tvLibrary{s}.Media(r.Context(), id, prefix, "")
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
+	obj, _ := s.cfg.Library.Get(id)
+	item := obj.(*media.Item)
+	info, known := s.playback.cached(item.Path)
+	if !known && quality != "original" && s.playback.shouldProbe(item.Path) {
+		// Probe once: inspect remembers the result, and a file that cannot
+		// be probed is not tried again for a while.
+		if info, err = s.playback.inspect(r.Context(), item.Path); err != nil {
+			s.playback.probeFailed(item.Path, err)
+		}
+	}
+	note := ""
+	if quality == qualityLower {
+		speed := linkSpeed(r)
+		if level, convert = convertLevelFor(info, speed); convert {
+			note = convertNote(level, info, speed)
+		} else {
+			note = "The connection carries the original, so it plays as it is."
+		}
+	}
+	if s.playback.ffmpeg == "" && convert {
+		convert, note = false, "The server cannot convert videos without FFmpeg, so the original plays."
+	}
+	quality = "original"
+	if convert {
+		quality = level.Name
+		video.URL = prefix + convertPrefix + level.Name + "/" + id
+		video.MIMEType = convertMIME
+		video.Metadata = s.buildDIDL(didlView{base: prefix, level: &level}, []media.Object{item}, item.ParentID)
+	}
 	writePlayerJSON(w, r, struct {
-		URL      string `json:"url"`
-		Title    string `json:"title"`
-		MIMEType string `json:"mime"`
-		Metadata string `json:"metadata"`
-		Next     string `json:"next"`
-	}{video.URL, video.Title, video.MIMEType, video.Metadata, nextItem(s.cfg.Library, id)})
+		URL      string  `json:"url"`
+		Title    string  `json:"title"`
+		MIMEType string  `json:"mime"`
+		Metadata string  `json:"metadata"`
+		Next     string  `json:"next"`
+		Quality  string  `json:"quality"`
+		Note     string  `json:"note,omitempty"`
+		Bitrate  float64 `json:"bitrate,omitempty"`
+		Duration float64 `json:"duration,omitempty"`
+	}{video.URL, video.Title, video.MIMEType, video.Metadata, nextItem(s.cfg.Library, id),
+		quality, note, info.Bitrate, info.Duration})
 }
 
 // servePlayNext puts a video at the top of the relay's ▶ Play next folder,

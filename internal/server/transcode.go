@@ -206,6 +206,11 @@ type browserPlayback struct {
 	probes   map[string]probedVideo
 	sessions map[string]*playbackSession
 	closed   bool
+
+	// Background probing for converted streams (convert.go).
+	probeQueue    map[string]bool
+	probing       bool
+	probeFailures map[string]time.Time
 }
 
 // newBrowserPlayback finds FFmpeg and the video hardware. Session buffers
