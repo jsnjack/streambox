@@ -108,7 +108,7 @@ ol li{margin:.3em 0}.back{color:#999;text-decoration:none;font-size:.9em}
 {{if .Enabled}}
 <h2>Pair a device</h2>
 <div class="pair"><div class="qr">{{.QR}}</div><div>
-<p>On Android: scan the code with the camera and open the link with <strong>StreamBox</strong>, or enter this code in the app:</p>
+<p>On Android: scan the code with the camera, open the link and press <strong>Open in the StreamBox app</strong>, or enter this code in the app:</p>
 <p class="code">{{.Code}}</p>
 <p>On a laptop: <code>streambox relay pair '{{.Link}}'</code></p>
 <p class="muted">The code works until {{.Expires}}. Pair while the device can reach this server: at home, or over the VPN.</p>

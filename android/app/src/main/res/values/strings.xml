@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">StreamBox</string>
+    <string name="tab_share">Share</string>
+    <string name="tab_library">Library</string>
+    <string name="tab_take">Take with you</string>
+    <string name="cancel">Cancel</string>
+    <string name="remove">Remove</string>
+
+    <!-- Notifications and the Quick Settings tile -->
+    <string name="channel_sharing">Sharing</string>
+    <string name="channel_sharing_description">Shows while the TVs on this Wi-Fi can see StreamBox, or while videos download</string>
+    <string name="channel_alerts">Alerts</string>
+    <string name="channel_alerts_description">Says when sharing stops by itself, or when the videos to keep are ready</string>
+    <string name="notification_sharing_title">Sharing StreamBox</string>
+    <string name="notification_download_title">Downloading videos to keep</string>
+    <string name="notification_shared_with">Shared with %1$s</string>
+    <string name="notification_ready">Ready: %1$d of %2$d</string>
+    <string name="notification_starting">Starting…</string>
+    <string name="notification_server_down">Home server unreachable: videos already here still play</string>
+    <string name="notification_tap_title">Share StreamBox here?</string>
+    <string name="notification_tap_text">Tap to share with the TVs on %1$s.</string>
+    <string name="action_stop">Stop</string>
+    <string name="tile_label">StreamBox</string>
+    <string name="tile_on">Sharing</string>
+    <string name="tile_off">Not sharing</string>
+    <plurals name="tvs_watching">
+        <item quantity="one">%d TV watching</item>
+        <item quantity="other">%d TVs watching</item>
+    </plurals>
+    <plurals name="download_done">
+        <item quantity="one">%d video is ready to take with you.</item>
+        <item quantity="other">%d videos are ready to take with you.</item>
+    </plurals>
+
+    <string name="download_partial">Stopped downloading. Ready: %1$d of %2$d; the others are gone from the server, or it does not answer.</string>
+
+    <!-- Why sharing stopped -->
+    <string name="stopped_not_paired">Pair with your StreamBox first.</string>
+    <string name="stopped_no_permission">StreamBox needs access to devices on the local network to share with the TVs.</string>
+    <string name="stopped_no_wifi">Connect to the Wi-Fi the TV uses, then share again.</string>
+    <string name="stopped_failed">Sharing could not start: %1$s</string>
+    <string name="stopped_wifi_changed">Stopped sharing: the Wi-Fi changed.</string>
+    <string name="stopped_time_limit">Stopped downloading: Android allows six hours a day. Downloads go on while sharing, or after Download now tomorrow.</string>
+    <string name="permission_denied">Without access to devices on the local network, StreamBox cannot share with the TVs.</string>
+
+    <!-- Pairing -->
+    <string name="pair_title">Pair with your StreamBox</string>
+    <string name="pair_intro">On the home server, open Watch elsewhere (/ui/away). Scan its code and press Open in the StreamBox app, or type the server\'s address and the code below. This device must reach the server: at home, or over the VPN.</string>
+    <string name="pair_server">Server address</string>
+    <string name="pair_server_hint">http://192.168.1.10:8080</string>
+    <string name="pair_code">Pairing code</string>
+    <string name="pair_name">Name on the TVs</string>
+    <string name="pair_name_hint">TVs list StreamBox as “StreamBox (via %1$s)”.</string>
+    <string name="pair_button">Pair</string>
+    <string name="pair_again">Pair again</string>
+    <string name="paired">Paired with %1$s.</string>
+    <string name="unpair">Unpair</string>
+
+    <!-- Share -->
+    <string name="checks_title">Checks</string>
+    <string name="check_server_ok">Home server: %1$s · %2$d ms</string>
+    <string name="check_server_checking">Home server: checking…</string>
+    <string name="check_server_down">Home server: does not answer</string>
+    <string name="check_server_unpaired">Home server: no longer accepts this device</string>
+    <string name="check_vpn_on">VPN: connected</string>
+    <string name="check_vpn_off">VPN: not connected</string>
+    <string name="check_wifi">Wi-Fi: %1$s</string>
+    <string name="check_wifi_none">Wi-Fi: not connected</string>
+    <string name="hint_vpn">Turn on the VPN to reach the home server. Videos already on this device still play.</string>
+    <string name="hint_wifi">Connect to the Wi-Fi the TV uses.</string>
+    <string name="hint_home">You are at home: the TVs here already see StreamBox. Take with you downloads videos at full speed now.</string>
+    <string name="hint_clash">This Wi-Fi uses the same addresses as your home network, so the VPN cannot reach the server. Share from a phone hotspot instead, or change this router\'s addresses.</string>
+    <string name="hint_repair">The server forgot this device: pair it again from Watch elsewhere.</string>
+    <string name="share_switch">Share with TVs on this Wi-Fi</string>
+    <string name="share_switch_download">Downloading videos to keep</string>
+    <string name="share_tvs_see">TVs list it as “%1$s”</string>
+    <string name="share_browser">TV browser: %1$s</string>
+    <string name="share_speed">VPN speed: %1$s</string>
+    <string name="share_cached">On this device: %1$s · ready to play: %2$d</string>
+    <string name="share_no_tvs">No TV has connected yet. Open StreamBox in the TV\'s media app: on LG, Photo &amp; Video; on Samsung, Source.</string>
+    <string name="share_events">Activity</string>
+    <string name="auto_share">Share automatically on this Wi-Fi</string>
+    <string name="auto_share_note">StreamBox starts sharing by itself whenever this device joins the Wi-Fi, and stops when it leaves.</string>
+    <string name="auto_share_networks">Also shares automatically on</string>
+    <string name="auto_share_battery">Android may refuse to start sharing in the background. Let StreamBox run in the background so it starts by itself; otherwise it asks with a notification.</string>
+    <string name="auto_share_battery_button">Allow in the background</string>
+    <string name="settings_title">This device</string>
+    <string name="settings_name_note">Takes effect the next time sharing starts.</string>
+    <string name="settings_cache">Space for videos: %1$d GB</string>
+    <string name="settings_paired_with">Paired with %1$s</string>
+
+    <!-- Library -->
+    <string name="library_unavailable">The library shows once this device is paired.</string>
+
+    <!-- Take with you -->
+    <string name="take_intro">Tick videos to keep on this device. They download now, at full speed at home, and play on the TV here even while the VPN is down.</string>
+    <string name="take_kept">%1$d to keep · %2$s on this device</string>
+    <string name="take_refresh">Refresh</string>
+    <string name="take_download_now">Download now</string>
+    <string name="take_offline">The home server does not answer: this is the last list it sent.</string>
+    <string name="take_unreachable">The home server does not answer. Turn on the VPN, then Refresh.</string>
+    <string name="take_loading">Loading the library…</string>
+    <string name="take_empty">The library is empty.</string>
+    <string name="take_watched">Watched</string>
+    <string name="take_ready">Ready</string>
+    <string name="take_play_on_tv">Play on TV</string>
+    <string name="tv_choose_title">Play “%1$s” on</string>
+    <string name="tv_searching">Searching for TVs…</string>
+    <string name="tv_none">No TV found. Check that the TV is on and on this Wi-Fi.</string>
+    <string name="tv_search_again">Search again</string>
+    <string name="tv_playing">Playing %1$s on %2$s</string>
+    <string name="tv_needs_sharing">Share with the TVs on this Wi-Fi first.</string>
+</resources>

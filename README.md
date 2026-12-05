@@ -169,6 +169,23 @@ that fits the relay's measured speed. The Away page lists the relays that
 reported in the last 10 minutes, with their speed, cache and TVs, and a
 **Disconnect** button; changing `relay_secret` revokes every pairing.
 
+#### On an Android phone or tablet
+
+The **StreamBox** app (Android 10 or later) is the same relay, built for
+the device you carry. Install `streambox.apk` from the latest release (the
+Away page links it), then scan the Away page's QR code and press **Open in
+the StreamBox app** to pair. At her flat, with the VPN up:
+
+- **Share** checks the home server, the VPN and the Wi-Fi, then one switch
+  shares with the TVs on that Wi-Fi. The notification shows how many TVs
+  watch and the VPN's speed. Turn on **Share automatically on this Wi-Fi**
+  and it starts by itself next time; a Quick Settings tile does the same.
+- **Library** is the web UI through the relay, with Play on TV.
+- **Take with you**: tick episodes to keep on the device. They download at
+  once (at full speed at home) and play on her TV even with the VPN down.
+
+Building it, its permissions and its tests: [android/README.md](android/README.md).
+
 ### Thumbnails
 
 Install [FFmpeg](https://ffmpeg.org/download.html) on the server and ensure

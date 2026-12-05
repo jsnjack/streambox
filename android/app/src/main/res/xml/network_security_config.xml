@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Cleartext HTTP is allowed on purpose: the home server, the TVs and the
+    relay on 127.0.0.1 speak plain HTTP on private networks (DLNA has no
+    TLS), and the server's address is the user's own, so no domain list fits.
+    The VPN encrypts the way home.
+-->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -246,3 +246,17 @@ func TestLibraryJSON(t *testing.T) {
 		t.Errorf("library = %s", w.Body.String())
 	}
 }
+
+// The QR code's link opens a page whose button hands the server and code
+// to the Android app.
+func TestPairPageOpensTheApp(t *testing.T) {
+	s := newTestServer(t, Config{RelaySecret: []byte("test secret")})
+	r := httptest.NewRequest(http.MethodGet, "/relay/pair?code=ABCD-EFGH", nil)
+	r.Host = "192.168.1.10:8080"
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
+	want := `href="streambox://pair?server=http%3A%2F%2F192.168.1.10%3A8080&amp;code=ABCD-EFGH"`
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+		t.Errorf("pair page = %d, want %s in\n%s", w.Code, want, w.Body.String())
+	}
+}

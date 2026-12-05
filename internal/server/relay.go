@@ -208,8 +208,10 @@ func normalizeCode(code string) string {
 func (s *Server) servePair(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		code := escXML(r.URL.Query().Get("code"))
-		_, err := fmt.Fprintf(w, pairPage, code, escXML(s.requestBase(r)+r.URL.RequestURI()))
+		code := r.URL.Query().Get("code")
+		base := s.requestBase(r)
+		app := "streambox://pair?server=" + url.QueryEscape(base) + "&code=" + url.QueryEscape(code)
+		_, err := fmt.Fprintf(w, pairPage, escXML(app), escXML(code), escXML(base+r.URL.RequestURI()))
 		logFprintErr(r.Context(), "write pairing page", err)
 		return
 	}
@@ -485,9 +487,11 @@ func (s *Server) serveDisconnect(w http.ResponseWriter, r *http.Request) {
 const pairPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Pair a relay · StreamBox</title>
 <style>body{font-family:system-ui,sans-serif;max-width:560px;margin:3em auto;padding:0 1.2em;background:#111;color:#eee;line-height:1.5}
-code{background:#222;padding:.15em .4em;border-radius:4px}.code{font-size:2em;letter-spacing:.1em;font-weight:700}</style></head><body>
+code{background:#222;padding:.15em .4em;border-radius:4px}.code{font-size:2em;letter-spacing:.1em;font-weight:700}
+.open{display:inline-block;background:#2f6fd1;color:#fff;text-decoration:none;font-weight:600;padding:.7em 1.2em;border-radius:8px}</style></head><body>
 <h1>Pair a StreamBox relay</h1>
-<p>Open this link with the <strong>StreamBox</strong> Android app to pair it, or use the code below.</p>
+<p><a class="open" href="%s">Open in the StreamBox app</a></p>
+<p>Or enter this code in the app, with this server's address:</p>
 <p class="code">%s</p>
 <p>On a laptop: <code>streambox relay pair '%s'</code></p>
 <p>The code works for 15 minutes.</p>

@@ -1,6 +1,7 @@
 # AGENTS.md
 
-> See [AGENTS.universal.md](./AGENTS.universal.md) and [AGENTS.go.md](./AGENTS.go.md) for universal conventions.
+> See [AGENTS.universal.md](./AGENTS.universal.md) and [AGENTS.go.md](./AGENTS.go.md) for universal conventions,
+> and [AGENTS.android.md](./AGENTS.android.md) for the Android app in `android/`.
 > Refresh: `make standards`
 
 ---
@@ -133,6 +134,14 @@ internal/
     ssdp.go                   SSDP multicast discovery: NOTIFY broadcasts on
                               all physical IPv4 interfaces, M-SEARCH replies,
                               10s alive cadence, byebye-on-shutdown.
+android/                      The Android app (Kotlin, android/README.md):
+  core/                       The relay in plain Kotlin, JVM-tested: HTTP,
+                              XML, SSDP, GENA, read-ahead cache, TV control,
+                              /ui/tv, Relay.
+  platform/                   Foreground service, settings, networks,
+                              auto-share, Quick Settings tile.
+  ui/                         Compose: Share, Library (WebView), Take with
+                              you, pairing.
 ```
 
 ---
@@ -183,6 +192,7 @@ internal/
 
 ```bash
 make check                            # full validation gate (fmt+vet+build+test+lint)
+make android-check                    # Android APK, JVM tests, lint (android/README.md)
 make build                            # multi-arch binaries under bin/
 ./streambox                           # INFO+ on stderr
 ./streambox --debug                   # DEBUG+ on stderr
@@ -382,8 +392,18 @@ files themselves, not state files.
   videos marked watched, which the cache drops after 30 idle minutes.
   Prepare (before Play on TV) waits up to 15 s for the first and last
   block, because Samsung answers 716 when the first bytes are slow, and
-  posts `/relay/play-next`. The Android app is a separate Kotlin
-  implementation of the same protocol (`android/`).
+  posts `/relay/play-next`. A relay reports played ranges once more when
+  it stops.
+- **Android app: the same relay in Kotlin, not the Go binary.** Native
+  code keeps the APK small (2.6 MB) and lets the core use Android's
+  networks directly. Change the protocol in both: `internal/relay` and
+  `android/.../core`, whose JVM tests and the opt-in `InteropTest` (a
+  real server) cover it. The core has its own HTTP/1.1 client and server
+  because HttpURLConnection refuses SUBSCRIBE and NOTIFY, rewrites Host
+  and unzips replies. Sockets to TVs are bound to the Wi-Fi network
+  (`Network.bindSocket`), since a VPN may take all traffic. While the
+  server is away, Play on TV uses the DIDL description the cache kept.
+  The server's pairing page links `streambox://pair?server=…&code=…`.
 
 ---
 

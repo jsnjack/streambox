@@ -223,6 +223,10 @@ func (r *Relay) Run(ctx context.Context) error {
 	defer cancel()
 	_ = httpServer.Shutdown(shutdown)
 	stop()
+	// What the TVs read since the last report still counts as watching.
+	final, cancelFinal := context.WithTimeout(context.Background(), 3*time.Second)
+	r.report(final, make(chan error, 1))
+	cancelFinal()
 	if r.cache != nil {
 		r.cache.Close()
 	}
