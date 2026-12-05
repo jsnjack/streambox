@@ -54,7 +54,8 @@ internal/
                               VA-API/software H.264 conversion, HLS sessions
                               that run ahead under a SIGSTOP/SIGCONT pacer,
                               segment pruning and buffer cleanup.
-    static/                   Player JavaScript/CSS and vendored hls.js 1.7.3
+    static/                   Player JavaScript/CSS, tv.js/tv.css (Play on TV
+                              menu and now-playing bar), vendored hls.js 1.7.3
                               with Apache 2.0 license and provenance.
     thumbnails.go             On-demand FFmpeg frame extraction, bounded
                               in-memory LRU cache, JPEG_TN HTTP endpoint.
@@ -78,12 +79,25 @@ internal/
                               in-memory log; per-device traffic, CPU,
                               hostname and MAC; live streams; conversions;
                               /ui/activity page.
+    tv.go                     tvLibrary: Play on TV's view of the library
+                              (DIDL metadata from buildDIDL, next video in
+                              the folder).
     usage.go                  CPU time of helper processes (ProcessState,
                               /proc/<pid>/stat) and of streambox (getrusage).
     server.go                 UPnP device + service descriptors,
                               ContentDirectory SOAP, file serving,
                               event subscriptions, web UI templates,
                               auto-regen state machine.
+  renderer/
+    discovery.go              Finder: M-SEARCH for MediaRenderers on the SSDP
+                              interfaces, device descriptions, 30 s cache.
+    control.go                Controller: AVTransport/RenderingControl SOAP
+                              (play, pause, seek, stop, status, volume) and
+                              the Samsung retry ladder in Play.
+    api.go                    API: /ui/tv endpoints for the web UI, one
+                              session per TV polled every second, next
+                              episode on end. Library is the server (or
+                              relay) side: media URLs and next video.
   ssdp/
     ssdp.go                   SSDP multicast discovery: NOTIFY broadcasts on
                               all physical IPv4 interfaces, M-SEARCH replies,
@@ -270,6 +284,17 @@ files themselves, not state files.
   a fresh fetch.
 - **Manual "Regenerate UUID" button.** Same flow as auto-regen; kept as an
   emergency lever for stuck clients.
+- **Play on TV (DMC).** `renderer.API` is mounted at `/ui/tv` and is
+  viewer-allowed. The media URL handed to a TV uses the local address the
+  routing table picks for the TV's host and `cfg.Port`; the metadata is the
+  item's own `buildDIDL` output with the same base, because Samsung checks
+  it against what it accepts when browsing. `Controller.Play` retries
+  714/402/501/600 with `video/x-mkv` (Matroska) and then empty metadata,
+  stops and retries on 705/701, retries `Play` on 701, and maps HTTP
+  401/403 and UPnP 606 to `ErrNotAllowed` (Samsung's Allow prompt). The
+  session poller ends a session 10 s after the TV stops, or plays
+  `Library.Next` when it stopped within 30 s of the end. Watching is
+  tracked by the TV's own `/files` requests, as for browsing.
 - **Admins and viewers.** Delete, rescan, restart, regenerate UUID and the
   Activity page are admin-only (`Server.adminAction`: POST, same origin,
   `isAdmin`). A request is an admin's when its remote IP is in

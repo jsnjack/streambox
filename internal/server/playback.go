@@ -35,9 +35,9 @@ func (s *Server) Close() {
 func (s *Server) servePlayerAsset(w http.ResponseWriter, r *http.Request) {
 	name := strings.TrimPrefix(r.URL.Path, "/ui/assets/")
 	switch name {
-	case "player.js", "hls.light.min.js":
+	case "player.js", "hls.light.min.js", "tv.js":
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	case "player.css":
+	case "player.css", "tv.css":
 		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	default:
 		http.NotFound(w, r)
@@ -304,10 +304,12 @@ const uiWatchPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>%s · StreamBox</title>
 <link rel="stylesheet" href="/ui/assets/player.css">
+<link rel="stylesheet" href="/ui/assets/tv.css">
 <script src="/ui/assets/player.js" defer></script>
+<script src="/ui/assets/tv.js" defer></script>
 </head><body data-id="%s">
 <header><a class="back" href="/ui" aria-label="Back to library">← Library</a><span class="brand">STREAMBOX</span></header>
-<main><div class="heading"><div><p class="eyebrow">NOW PLAYING</p><h1>%s</h1></div><a class="download" href="/files/%s?download=1" download>Download original ↓</a></div>
+<main><div class="heading"><div><p class="eyebrow">NOW PLAYING</p><h1>%s</h1></div><div class="heading-actions"><button type="button" class="tv-play" data-tv-play="%s" data-title="%s">Play on TV ▾</button><a class="download" href="/files/%s?download=1" download>Download original ↓</a></div></div>
 <div class="player" id="player">
 <video id="video" playsinline preload="metadata"></video>
 <p class="notice" id="notice" role="status" hidden></p>
@@ -321,6 +323,6 @@ const uiWatchPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 
 func (s *Server) renderWatchPage(w http.ResponseWriter, r *http.Request, item *media.Item) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, err := fmt.Fprintf(w, uiWatchPage, escXML(item.Title), item.ID, escXML(item.Title), item.ID)
+	_, err := fmt.Fprintf(w, uiWatchPage, escXML(item.Title), item.ID, escXML(item.Title), item.ID, escXML(item.Title), item.ID)
 	logFprintErr(r.Context(), "ui: write watch page", err)
 }

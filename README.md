@@ -93,6 +93,26 @@ falls below 15 seconds and keeps falling, or after a stall; it steps back up
 after a minute with more than a minute buffered and speed to spare. Network
 errors are retried with backoff for up to a minute without progress.
 
+### Play on TV
+
+Every video in the web UI has a **▶ TV** button (and the player page a
+**Play on TV** button) that lists the TVs on the network which accept
+commands: UPnP MediaRenderers, which LG and Samsung TVs are. Pick one and
+the TV plays the original file with its own player, so you can choose an
+episode on your phone instead of with the TV remote. A bar at the bottom of
+the page then shows what the TV is playing, with pause, ±10 seconds,
+volume, stop and **Next episode**, which starts the next video in the same
+folder when this one ends. The bar follows the TV by asking it for its
+position every second.
+
+Samsung TVs ask once whether to allow the device: choose **Allow** with the
+remote. To stop the question, set Settings → General → External Device
+Manager → Device Connection Manager → Access Notification to **First time
+only**. When a TV refuses the description of a Matroska file, streambox
+retries as `video/x-mkv` (older Samsung models) and then without a
+description. If a TV still refuses, play the video from the TV's own media
+app, which uses only browsing.
+
 ### Thumbnails
 
 Install [FFmpeg](https://ffmpeg.org/download.html) on the server and ensure

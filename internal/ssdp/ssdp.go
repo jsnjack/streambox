@@ -284,8 +284,16 @@ func (s *Server) UpdateIdentity(uuid, location string) {
 // If a specific interface was configured, only that one is returned.
 // Otherwise, all physical interfaces with IPv4 addresses are returned.
 func (s *Server) activeIfaces() []*net.Interface {
-	if s.iface != nil {
-		return []*net.Interface{s.iface}
+	return Interfaces(s.iface)
+}
+
+// Interfaces returns the interfaces SSDP uses: only iface when it is not
+// nil, otherwise every physical interface that is up, supports multicast
+// and has an IPv4 address. Virtual interfaces (containers, VMs, tunnels)
+// are left out.
+func Interfaces(iface *net.Interface) []*net.Interface {
+	if iface != nil {
+		return []*net.Interface{iface}
 	}
 	ifaces, err := net.Interfaces()
 	if err != nil {

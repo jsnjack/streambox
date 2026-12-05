@@ -20,6 +20,8 @@ import (
 
 	"streambox/internal/loglevel"
 	"streambox/internal/media"
+	"streambox/internal/renderer"
+	"streambox/internal/ssdp"
 )
 
 // logFprintErr records a Fprint/Fprintf write error to the HTTP response
@@ -67,6 +69,9 @@ type Config struct {
 	// rescan, restart and see the Activity page. Nil means this machine's
 	// own networks (see adminNetworks).
 	AdminNetworks []netip.Prefix
+	// TVInterfaces returns the interfaces to look for TVs on; nil uses
+	// every physical interface.
+	TVInterfaces func() []*net.Interface
 	// PlaybackDir holds browser conversion buffers; buffers left there by an
 	// earlier run are removed at start. Empty uses the system temp directory.
 	PlaybackDir string
@@ -88,6 +93,7 @@ type Server struct {
 	watching   watchTracker
 	activity   activityLog
 	access     accessControl
+	tv         *renderer.API
 
 	// Auto-regen state. A library change marks regenPending=true; the next
 	// gate evaluation (BumpUpdateID or the background ticker) fires
@@ -144,6 +150,11 @@ func New(cfg Config) *Server {
 		},
 		playback: newBrowserPlayback(cfg.PlaybackDir),
 	}
+	interfaces := cfg.TVInterfaces
+	if interfaces == nil {
+		interfaces = func() []*net.Interface { return ssdp.Interfaces(nil) }
+	}
+	s.tv = &renderer.API{Finder: &renderer.Finder{Interfaces: interfaces}, Library: tvLibrary{s}, Port: cfg.Port}
 	s.mux.HandleFunc("/device.xml", s.deviceDesc)
 	s.mux.HandleFunc("/contentdirectory.xml", s.contentDirSCPD)
 	s.mux.HandleFunc("/connectionmanager.xml", s.connMgrSCPD)
@@ -169,6 +180,8 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("/ui/restart", s.restartService)
 	s.mux.HandleFunc("/ui/regen-uuid", s.regenUUID)
 	s.mux.HandleFunc("/ui/activity", s.serveActivity)
+	s.mux.Handle("/ui/tv", s.tv)
+	s.mux.Handle("/ui/tv/", s.tv)
 	go s.regenCheckLoop()
 	return s
 }
@@ -754,8 +767,8 @@ func (s *Server) renderSection(ctx context.Context, w http.ResponseWriter, title
 		}
 		_, err := fmt.Fprintf(w,
 			`<li>%s<div class="item-info"><a class="title" href="/ui/watch?id=%s">%s</a>%s</div>`+
-				`<div class="actions"><a class="download" href="/files/%s?download=1" download>Download</a>%s%s</div></li>`,
-			thumbnail, item.ID, escXML(item.Title), size, item.ID, discard, del)
+				`<div class="actions"><button type="button" class="tv-play" data-tv-play="%s" data-title="%s">▶ TV</button><a class="download" href="/files/%s?download=1" download>Download</a>%s%s</div></li>`,
+			thumbnail, item.ID, escXML(item.Title), size, item.ID, escXML(item.Title), item.ID, discard, del)
 		logFprintErr(ctx, "ui: write section item", err)
 	}
 	_, err = fmt.Fprint(w, `</ul></div>`)
@@ -919,6 +932,8 @@ func fmtSize(b int64) string {
 const uiHeader = `<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>StreamBox</title>
+<link rel="stylesheet" href="/ui/assets/tv.css">
+<script src="/ui/assets/tv.js" defer></script>
 <style>
   body{font-family:sans-serif;max-width:700px;margin:2em auto;padding:0 1em;background:#111;color:#eee}
   .topbar{display:flex;align-items:stretch;gap:.6em;margin-bottom:.5em;flex-wrap:wrap}
