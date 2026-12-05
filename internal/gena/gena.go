@@ -77,6 +77,48 @@ func (ss *Subscriptions) Remove(sid string) {
 	ss.mu.Unlock()
 }
 
+// Handle answers a SUBSCRIBE, renewal or UNSUBSCRIBE request. current
+// returns the SystemUpdateID for a new subscriber's first event;
+// subscribed, when set, runs after each new subscription.
+func (ss *Subscriptions) Handle(w http.ResponseWriter, r *http.Request, current func() int64, subscribed func()) {
+	timeout := fmt.Sprintf("Second-%d", int(Timeout.Seconds()))
+	switch r.Method {
+	case "SUBSCRIBE":
+		callback := strings.Trim(r.Header.Get("CALLBACK"), "<>")
+		if callback == "" {
+			// Renewal. Per UPnP spec, an unknown SID must return 412 so the
+			// control point re-SUBSCRIBEs (and receives a fresh initial
+			// event with current state).
+			sid := r.Header.Get("SID")
+			if !ss.Renew(sid) {
+				w.WriteHeader(http.StatusPreconditionFailed)
+				return
+			}
+			w.Header().Set("SID", sid)
+			w.Header().Set("TIMEOUT", timeout)
+			return
+		}
+		sid := ss.Add(callback)
+		w.Header().Set("SID", sid)
+		w.Header().Set("TIMEOUT", timeout)
+		if subscribed != nil {
+			subscribed()
+		}
+		// Send the initial event with the current SystemUpdateID; drop the
+		// subscription if the callback isn't reachable.
+		go func() {
+			if !ss.NotifyOne(sid, current()) {
+				ss.Remove(sid)
+			}
+		}()
+	case "UNSUBSCRIBE":
+		ss.Remove(r.Header.Get("SID"))
+		w.WriteHeader(http.StatusOK)
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
 // Notify sends updateID to every subscriber and evicts those that fail.
 func (ss *Subscriptions) Notify(updateID int64) {
 	ss.mu.Lock()

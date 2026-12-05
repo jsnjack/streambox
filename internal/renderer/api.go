@@ -259,7 +259,7 @@ func explain(device Device, err error) (int, failure) {
 
 // base returns the URL prefix the TV can fetch videos from.
 func (a *API) base(device Device) (string, error) {
-	host := device.host()
+	host := device.Host()
 	if host == "" {
 		return "", errors.New("the TV has no address")
 	}

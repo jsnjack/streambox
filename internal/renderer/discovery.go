@@ -57,8 +57,8 @@ func (d Device) Samsung() bool {
 	return strings.Contains(strings.ToLower(d.Manufacturer), "samsung")
 }
 
-// host returns the host of the device's control URL.
-func (d Device) host() string {
+// Host returns the host of the device's control URL.
+func (d Device) Host() string {
 	parsed, err := url.Parse(d.AVTransport)
 	if err != nil {
 		return ""

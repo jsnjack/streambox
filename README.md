@@ -113,6 +113,62 @@ retries as `video/x-mkv` (older Samsung models) and then without a
 description. If a TV still refuses, play the video from the TV's own media
 app, which uses only browsing.
 
+### Watch elsewhere: the relay
+
+A **relay** shows streambox to the TVs at another place, such as a friend's
+flat, when only your laptop (or Android tablet) has a VPN back home. The
+TVs there need no VPN and no app: their media app lists
+"StreamBox (via laptop)" and plays from it. The relay announces the server
+on that Wi-Fi, forwards the TVs' requests through the VPN, and answers the
+TVs' event subscriptions itself, because the server cannot reach them.
+
+1. On a device at home, open **Away** in the web UI (admin only). The first
+   time, it shows a `relay_secret` line to add to the config; restart
+   streambox and open it again.
+2. Pair the laptop while it can reach the server (at home or over the VPN)
+   with the command the page shows:
+
+   ```bash
+   streambox relay pair 'http://10.8.0.1:8080/relay/pair?code=ABCD-EFGH'
+   ```
+
+   The code works for 15 minutes. The pairing is kept in
+   `~/.config/streambox/relay.json`.
+3. At her flat, with the VPN up:
+
+   ```console
+   $ streambox relay
+   ✓ Home server   http://10.8.0.1:8080       24 ms · 38.0 Mbps
+   ✓ This network  wlp2s0 192.168.0.23/24     no address clash with home
+   ✓ Sharing       "StreamBox (via laptop)" with 192.168.0.0/24, read-only
+     TV browser    http://192.168.0.23:8080
+   21:02  LG TV  192.168.0.40  browsing
+   21:03  LG TV  192.168.0.40  playing Show S01E03 · 38.0 Mbps
+   21:47  Show S01E03  watched to the end ✓
+   ```
+
+Videos go through a **read-ahead cache** (`~/.cache/streambox/relay`, at
+most 16 GB, least recently used out first): the relay downloads ahead of
+the TV over four connections, so a VPN that stalls or drops for a while
+costs nothing once a few minutes are cached, and a seek back plays at
+Wi-Fi speed. A TV that asks for bytes not yet downloaded waits for them
+rather than getting an error. When an episode is complete, the next one in
+its folder downloads too, and a watched episode leaves the cache. These
+downloads do not count as watching: the relay reports what the TV actually
+played, so Recently Watched and the watched ticks stay right. Flags:
+`--iface` picks the TVs' network, `--port` the port (8080), `--name` the
+name after "via", `--cache-size 0` turns the cache off.
+
+Relayed devices are always viewers: they cannot delete anything, and the
+relay refuses requests from outside its own network. The web UI works
+through the relay too, at the **TV browser** address: Play on TV lists the
+TVs at her flat, and a video sent that way also goes to a **▶ Play next**
+folder at the top of the relay's listing, so a TV that refuses the command
+can still play it from its media app. The web player starts at a quality
+that fits the relay's measured speed. The Away page lists the relays that
+reported in the last 10 minutes, with their speed, cache and TVs, and a
+**Disconnect** button; changing `relay_secret` revokes every pairing.
+
 ### Thumbnails
 
 Install [FFmpeg](https://ffmpeg.org/download.html) on the server and ensure
@@ -311,6 +367,10 @@ debug = false
 # Networks whose devices may delete, rescan, restart, regenerate the UUID and
 # see the Activity page (see "Admins and viewers").
 # admin_networks = ["192.168.178.0/24", "10.8.0.0/24"]
+
+# Signs the tokens of paired relays (see "Watch elsewhere"). Changing it
+# revokes every relay. `config init` writes a random one.
+relay_secret = "…"
 ```
 
 ### Admins and viewers

@@ -23,6 +23,8 @@ cmd/
   root.go                     Root cobra command: loads config, wires server +
                               ssdp, handles signals.
   config.go                   `streambox config init` subcommand.
+  relay.go                    `streambox relay` and `streambox relay pair`:
+                              flags, pairing file, size parsing.
   logger.go                   slog setup; defines LevelTrace and initLogger.
                               Fan-out handler: stderr (INFO or DEBUG) and an
                               optional trace file at TRACE level, set
@@ -79,6 +81,14 @@ internal/
                               in-memory log; per-device traffic, CPU,
                               hostname and MAC; live streams; conversions;
                               /ui/activity page.
+    relay.go                  Relay support on the server: pairing codes and
+                              HMAC tokens (RelaySecret), relayClients
+                              (X-Forwarded-For from a paired relay becomes
+                              RemoteAddr), per-relay name and UUID, hello,
+                              state, played reports, speed test, media for
+                              Play on TV, the ▶ Play next folder, disconnect.
+    away.go                   /ui/away (QR code, pairing code, relays) and
+                              /ui/library.json for apps.
     tv.go                     tvLibrary: Play on TV's view of the library
                               (DIDL metadata from buildDIDL, next video in
                               the folder).
@@ -98,6 +108,27 @@ internal/
                               session per TV polled every second, next
                               episode on end. Library is the server (or
                               relay) side: media URLs and next video.
+  gena/
+    gena.go                   UPnP event subscriptions (SUBSCRIBE, renew,
+                              UNSUBSCRIBE, NOTIFY), shared by the server and
+                              the relay.
+  relay/
+    pairing.go                Pairing (relay.json, 0600), pair-link parsing,
+                              Pair: code → id + token.
+    upstream.go               Requests to the server as a paired relay:
+                              token, name and measured link speed headers;
+                              /relay/state round trip; speed probe.
+    cache.go                  Read-ahead cache: sparse file + 1 MiB block
+                              bitmap per video, 4 workers, priority (waited
+                              block, index, 16 MiB ahead, rest, next
+                              episode), TVs held until data arrives, LRU,
+                              records on disk, played ranges.
+    network.go                Picks the TVs' network (default route, not the
+                              VPN), clash check, User-Agent device names.
+    relay.go                  Relay: SSDP announce under the server's relay
+                              UUID, allow-list, reverse proxy that keeps
+                              Host, local events and /ui/tv, state/hello/
+                              played loops, status lines.
   ssdp/
     ssdp.go                   SSDP multicast discovery: NOTIFY broadcasts on
                               all physical IPv4 interfaces, M-SEARCH replies,
@@ -335,6 +366,24 @@ files themselves, not state files.
   device; conversion sessions track their own FFmpeg CPU, live from `/proc`
   while running. The FFmpeg total adds running conversions to
   `RUSAGE_CHILDREN`, which counts a process only once it is waited for.
+
+- **Relay (StreamBox Away).** `streambox relay` shows the server on
+  another network through a VPN that only the relay's machine has. The
+  server builds links from `Host`, and the relay keeps the TV's `Host`, so
+  Browse replies need no rewriting. The relay answers SUBSCRIBE itself
+  (`gena`) and NOTIFYs when `/relay/state` (polled every 5 s) shows a new
+  SystemUpdateID; a new UUID gets byebye + alive. Its UUID is derived from
+  the server's UUID and the relay ID, so it changes with every regen. A
+  paired relay's `X-Forwarded-For` replaces RemoteAddr in `relayClients`,
+  so the Activity page, Samsung detection and watch thresholds see the
+  TV; the relay header keeps such requests viewers'. Read-ahead downloads
+  carry `X-StreamBox-Prefetch` and do not count as watching; the relay
+  posts what TVs read to `/relay/played` every 10 s, and the answer lists
+  videos marked watched, which the cache drops after 30 idle minutes.
+  Prepare (before Play on TV) waits up to 15 s for the first and last
+  block, because Samsung answers 716 when the first bytes are slow, and
+  posts `/relay/play-next`. The Android app is a separate Kotlin
+  implementation of the same protocol (`android/`).
 
 ---
 

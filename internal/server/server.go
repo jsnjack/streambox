@@ -325,54 +325,25 @@ func (s *Server) connMgrSCPD(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case "SUBSCRIBE":
-		callback := strings.Trim(r.Header.Get("CALLBACK"), "<>")
-		if callback == "" {
-			// Renewal — refresh timeout. Per UPnP spec, an unknown SID must
-			// return 412 so the control point re-SUBSCRIBEs (and receives a
-			// fresh initial event with current state).
-			sid := r.Header.Get("SID")
-			if !s.subs.Renew(sid) {
-				w.WriteHeader(http.StatusPreconditionFailed)
-				return
-			}
-			w.Header().Set("SID", sid)
-			w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", int(gena.Timeout.Seconds())))
+	s.subs.Handle(w, r, s.updateID.Load, func() {
+		// The SUBSCRIBE proves a client is alive and acknowledges the
+		// current UUID. Use this as the moment to broadcast byebye for any
+		// previously-used UUIDs — this evicts stale entries on clients
+		// (notably LG TVs) that ignore SSDP max-age. Skip the drain when no
+		// callback is wired so historic UUIDs aren't silently lost.
+		if s.cfg.SendByebye == nil {
 			return
 		}
-		sid := s.subs.Add(callback)
-		w.Header().Set("SID", sid)
-		w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", int(gena.Timeout.Seconds())))
-		// The SUBSCRIBE proves a client is alive and acknowledges the current
-		// UUID. Use this as the moment to broadcast byebye for any previously-
-		// used UUIDs — this evicts stale entries on clients (notably LG TVs)
-		// that ignore SSDP max-age. Skip the drain when no callback is wired
-		// so historic UUIDs aren't silently lost.
-		if s.cfg.SendByebye != nil {
-			if old := s.drainHistoricUUIDs(); len(old) > 0 {
-				go func(uuids []string) {
-					for _, u := range uuids {
-						s.cfg.SendByebye(u)
-					}
-					slog.Info("ssdp: historic byebye broadcast on subscribe",
-						slog.Int("count", len(uuids)))
-				}(old)
-			}
+		if old := s.drainHistoricUUIDs(); len(old) > 0 {
+			go func(uuids []string) {
+				for _, u := range uuids {
+					s.cfg.SendByebye(u)
+				}
+				slog.Info("ssdp: historic byebye broadcast on subscribe",
+					slog.Int("count", len(uuids)))
+			}(old)
 		}
-		// Send initial event with current SystemUpdateID; drop the sub if the
-		// callback isn't reachable.
-		go func() {
-			if !s.subs.NotifyOne(sid, s.updateID.Load()) {
-				s.subs.Remove(sid)
-			}
-		}()
-	case "UNSUBSCRIBE":
-		s.subs.Remove(r.Header.Get("SID"))
-		w.WriteHeader(http.StatusOK)
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
-	}
+	})
 }
 
 // ----- ContentDirectory:1 SOAP control -----
