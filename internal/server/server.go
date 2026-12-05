@@ -62,6 +62,9 @@ type Config struct {
 	OnRegenUUID      func()            // user-triggered regen via web UI
 	OnAutoRegen      func()            // auto-triggered regen on every library change (rate-limited by cooldown)
 	SendByebye       func(uuid string) // multicast ssdp:byebye for an arbitrary UUID
+	// PlaybackDir holds browser conversion buffers; buffers left there by an
+	// earlier run are removed at start. Empty uses the system temp directory.
+	PlaybackDir string
 }
 
 // Server is the HTTP server for all UPnP/DLNA and file-serving endpoints.
@@ -133,7 +136,7 @@ func New(cfg Config) *Server {
 			lookupAddr: net.DefaultResolver.LookupAddr,
 			arpPath:    "/proc/net/arp",
 		},
-		playback: newBrowserPlayback(),
+		playback: newBrowserPlayback(cfg.PlaybackDir),
 	}
 	s.mux.HandleFunc("/device.xml", s.deviceDesc)
 	s.mux.HandleFunc("/contentdirectory.xml", s.contentDirSCPD)
@@ -150,6 +153,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("/ui/playback/start", s.servePlaybackStart)
 	s.mux.HandleFunc("/ui/playback/stop", s.servePlaybackStop)
 	s.mux.HandleFunc("/ui/playback/finished", s.servePlaybackFinished)
+	s.mux.HandleFunc("/ui/playback/heartbeat", s.servePlaybackHeartbeat)
 	s.mux.HandleFunc("/ui", s.serveUI)
 	s.mux.HandleFunc("/ui/watch", s.serveWatch)
 	s.mux.HandleFunc("/ui/delete", s.deleteFile)

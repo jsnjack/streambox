@@ -16,7 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"streambox/internal/loglevel"
 )
 
 const (
@@ -24,20 +27,62 @@ const (
 	playbackStartTimeout = 30 * time.Second
 	playbackIdleTimeout  = time.Minute
 	playbackPollInterval = 100 * time.Millisecond
+	playbackPaceEvery    = 10 // poll intervals between pacing checks
 	playbackSessionLimit = 2
 	playbackProbeLimit   = 256
-	playbackMaxWidth     = 1920
-	playbackMaxHeight    = 1080
 	playbackCPUThreads   = "2"
-	playbackMaxRate      = "8M"
-	playbackBufferSize   = "16M"
 	processLogLimit      = 8 * 1024
 	playbackSegmentTime  = "2"
 	playbackPlaylistName = "index.m3u8"
 	playbackInitName     = "init.mp4"
+	playbackDirPattern   = "streambox-playback-"
+
+	// The encoder runs as fast as it can until it is playbackLeadMax seconds
+	// of video ahead of what the player has fetched, or holds
+	// playbackDiskLimit bytes of segments, then waits until the lead falls
+	// below playbackLeadMin. Segments more than playbackKeepBehind seconds
+	// behind the player are deleted, so short rewinds stay instant.
+	playbackLeadMax    = 300.0
+	playbackLeadMin    = 180.0
+	playbackDiskLimit  = 1 << 30
+	playbackKeepBehind = 120.0
+	// A paused session stays for playbackPausedLimit, kept alive by the
+	// player's heartbeat, and gives up its slot to a new session first.
+	playbackPausedLimit = 15 * time.Minute
 )
 
 var errPlaybackBusy = errors.New("another video is being converted; stop it before starting this one")
+
+// playbackLevel is one step of the quality ladder. The empty level,
+// "original", copies compatible H.264 and otherwise encodes like 1080p.
+type playbackLevel struct {
+	Name          string
+	Width, Height int
+	Bitrate       string // average video bitrate for hardware encoding
+	MaxRate       string
+	BufferSize    string
+	Bits          int // average video bits per second, for the player
+}
+
+var playbackLevels = []playbackLevel{
+	{Name: "1080p", Width: 1920, Height: 1080, Bitrate: "6M", MaxRate: "8M", BufferSize: "16M", Bits: 6_000_000},
+	{Name: "720p", Width: 1280, Height: 720, Bitrate: "3M", MaxRate: "4M", BufferSize: "8M", Bits: 3_000_000},
+	{Name: "480p", Width: 854, Height: 480, Bitrate: "1200k", MaxRate: "1600k", BufferSize: "3200k", Bits: 1_200_000},
+}
+
+// findPlaybackLevel returns the named level; "" and "original" give 1080p
+// for when the original cannot be copied.
+func findPlaybackLevel(name string) (playbackLevel, bool) {
+	if name == "" || name == "original" {
+		return playbackLevels[0], true
+	}
+	for _, level := range playbackLevels {
+		if level.Name == name {
+			return level, true
+		}
+	}
+	return playbackLevel{}, false
+}
 
 type processLog struct{ data []byte }
 
@@ -72,6 +117,7 @@ type videoStream struct {
 
 type playbackInfo struct {
 	Duration    float64
+	Bitrate     float64 // bits per second of the whole file, 0 when unknown
 	SourceStart float64
 	Video       videoStream
 	Audio       *videoStream
@@ -156,13 +202,29 @@ type browserPlayback struct {
 	ffmpeg   string
 	ffprobe  string
 	device   string
+	root     string // directory for session buffers; "" means the system temp directory
 	probes   map[string]probedVideo
 	sessions map[string]*playbackSession
 	closed   bool
 }
 
-func newBrowserPlayback() *browserPlayback {
-	m := &browserPlayback{probes: make(map[string]probedVideo), sessions: make(map[string]*playbackSession)}
+// newBrowserPlayback finds FFmpeg and the video hardware. Session buffers
+// go in root, where buffers left by an earlier run are removed; an empty
+// root uses the system temp directory.
+func newBrowserPlayback(root string) *browserPlayback {
+	m := &browserPlayback{root: root, probes: make(map[string]probedVideo), sessions: make(map[string]*playbackSession)}
+	if root != "" {
+		if err := os.MkdirAll(root, 0o700); err != nil {
+			slog.Warn("create playback buffer directory; using the temp directory", "dir", root, "err", err)
+			m.root = ""
+		} else if old, err := filepath.Glob(filepath.Join(root, playbackDirPattern+"*")); err == nil {
+			for _, dir := range old {
+				if err := os.RemoveAll(dir); err != nil {
+					slog.Warn("remove old playback buffer", "dir", dir, "err", err)
+				}
+			}
+		}
+	}
 	for name, dest := range map[string]*string{"ffmpeg": &m.ffmpeg, "ffprobe": &m.ffprobe} {
 		path, err := exec.LookPath(name)
 		if err != nil {
@@ -202,7 +264,7 @@ func (m *browserPlayback) inspect(ctx context.Context, path string) (playbackInf
 	ctx, cancel := context.WithTimeout(ctx, playbackProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.ffprobe, "-v", "error", "-threads", "1", "-show_entries",
-		"format=duration,start_time:stream=index,codec_type,codec_name,pix_fmt,profile,level,width,height,duration:stream_disposition=attached_pic", "-of", "json", absPath)
+		"format=duration,start_time,bit_rate:stream=index,codec_type,codec_name,pix_fmt,profile,level,width,height,duration:stream_disposition=attached_pic", "-of", "json", absPath)
 	var stderr processLog
 	cmd.Stderr = &stderr
 	output, err := cmd.Output()
@@ -214,6 +276,7 @@ func (m *browserPlayback) inspect(ctx context.Context, path string) (playbackInf
 		Format struct {
 			Duration string `json:"duration"`
 			Start    string `json:"start_time"`
+			Bitrate  string `json:"bit_rate"`
 		} `json:"format"`
 		Streams []videoStream `json:"streams"`
 	}
@@ -227,6 +290,9 @@ func (m *browserPlayback) inspect(ctx context.Context, path string) (playbackInf
 	}
 	if start, err := strconv.ParseFloat(probe.Format.Start, 64); err == nil {
 		result.SourceStart = start
+	}
+	if bitrate, err := strconv.ParseFloat(probe.Format.Bitrate, 64); err == nil && bitrate > 0 {
+		result.Bitrate = bitrate
 	}
 	for _, stream := range probe.Streams {
 		if stream.CodecType == "video" && stream.Disposition.AttachedPicture == 0 && result.Video.Codec == "" {
@@ -249,6 +315,9 @@ func (m *browserPlayback) inspect(ctx context.Context, path string) (playbackInf
 	if math.IsNaN(result.Duration) || math.IsInf(result.Duration, 0) {
 		result.Duration = 0
 	}
+	if result.Bitrate == 0 && result.Duration > 0 {
+		result.Bitrate = float64(info.Size()) * 8 / result.Duration
+	}
 	m.mu.Lock()
 	if len(m.probes) >= playbackProbeLimit {
 		clear(m.probes)
@@ -264,6 +333,7 @@ type playbackSession struct {
 	dir    string
 	start  float64
 	copy   bool
+	level  playbackLevel
 	source playbackInfo
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -279,6 +349,59 @@ type playbackSession struct {
 	started time.Time
 	ended   time.Time
 	sent    int64
+
+	// Pacing state, protected by mu. Times are seconds of the session's own
+	// timeline, which starts at 0 at the session's start position.
+	fetched     int     // highest segment number the player fetched, -1 before the first
+	playhead    float64 // the player's position, from its heartbeat
+	pausedSince time.Time
+	held        bool    // FFmpeg is stopped with SIGSTOP
+	kept        float64 // start of the oldest segment still on disk
+	encoded     float64 // end of the newest segment
+	complete    bool    // the playlist has its end tag
+	pruned      int     // segments at the start of the playlist already deleted
+	sizes       map[string]int64
+}
+
+// bufferState is what the player needs to decide whether a seek can stay
+// in the current session.
+type bufferState struct {
+	Kept     float64 `json:"kept"`
+	Encoded  float64 `json:"encoded"`
+	Complete bool    `json:"complete"`
+}
+
+func (s *playbackSession) buffer() bufferState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bufferState{Kept: s.kept, Encoded: s.encoded, Complete: s.complete}
+}
+
+// noteFetched records that the player fetched a segment.
+func (s *playbackSession) noteFetched(number int) {
+	s.mu.Lock()
+	s.fetched = max(s.fetched, number)
+	s.mu.Unlock()
+}
+
+// heartbeat records the player's position and whether it is paused, and
+// reports false once the session has been paused for longer than
+// playbackPausedLimit.
+func (s *playbackSession) heartbeat(at float64, paused bool, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !math.IsNaN(at) && !math.IsInf(at, 0) && at >= 0 {
+		s.playhead = at
+	}
+	switch {
+	case !paused:
+		s.pausedSince = time.Time{}
+	case s.pausedSince.IsZero():
+		s.pausedSince = now
+	case now.Sub(s.pausedSince) > playbackPausedLimit:
+		return false
+	}
+	return true
 }
 
 // sessionUsage is what a conversion session has done so far.
@@ -310,7 +433,10 @@ func (s *playbackSession) addSent(n int64) {
 	s.mu.Unlock()
 }
 
-func (m *browserPlayback) start(ctx context.Context, path string, info playbackInfo, start float64, force bool) (*playbackSession, error) {
+// start begins converting path at start seconds into a new session. force
+// encodes video that could be copied; levelName picks a step of the quality
+// ladder ("" or "original" copies when it can).
+func (m *browserPlayback) start(ctx context.Context, path string, info playbackInfo, start float64, force bool, levelName string) (*playbackSession, error) {
 	if m.ffmpeg == "" {
 		return nil, errors.New("install FFmpeg on the server to enable browser conversion")
 	}
@@ -318,6 +444,11 @@ func (m *browserPlayback) start(ctx context.Context, path string, info playbackI
 		math.IsNaN(info.Duration) || math.IsInf(info.Duration, 0) || start >= info.Duration {
 		return nil, errors.New("invalid playback position or unavailable video duration")
 	}
+	level, ok := findPlaybackLevel(levelName)
+	if !ok {
+		return nil, fmt.Errorf("unknown playback quality %q", levelName)
+	}
+	original := levelName == "" || levelName == "original"
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve conversion source: %w", err)
@@ -328,8 +459,8 @@ func (m *browserPlayback) start(ctx context.Context, path string, info playbackI
 	}
 	sessionCtx, cancel := context.WithCancel(context.Background())
 	session := &playbackSession{token: hex.EncodeToString(token[:]), path: path, start: start, source: info,
-		copy: info.copyVideo() && !force, cancel: cancel, done: make(chan struct{}), ready: make(chan error, 1),
-		started: time.Now()}
+		copy: info.copyVideo() && !force && original, level: level, cancel: cancel, done: make(chan struct{}),
+		ready: make(chan error, 1), started: time.Now(), fetched: -1, sizes: make(map[string]int64)}
 	if session.copy && start > 0 {
 		keyframe, err := m.keyframeStart(ctx, path, info, start)
 		if err != nil {
@@ -339,19 +470,11 @@ func (m *browserPlayback) start(ctx context.Context, path string, info playbackI
 			session.start = keyframe
 		}
 	}
-	m.mu.Lock()
-	busy := m.closed || len(m.sessions) >= playbackSessionLimit
-	for _, active := range m.sessions {
-		if !session.copy && !active.copy {
-			busy = true
-		}
-	}
-	if busy {
-		m.mu.Unlock()
+	if err := m.admit(session); err != nil {
 		cancel()
-		return nil, errPlaybackBusy
+		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "streambox-playback-")
+	dir, err := os.MkdirTemp(m.root, playbackDirPattern)
 	if err != nil {
 		m.mu.Unlock()
 		cancel()
@@ -429,6 +552,46 @@ func (m *browserPlayback) keyframeStart(ctx context.Context, path string, info p
 	return pts, nil
 }
 
+// admit returns with m.mu held once session fits within the session
+// limits, stopping paused sessions, longest paused first, to make room.
+func (m *browserPlayback) admit(session *playbackSession) error {
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return errPlaybackBusy
+		}
+		busy := len(m.sessions) >= playbackSessionLimit
+		for _, active := range m.sessions {
+			if !session.copy && !active.copy {
+				busy = true
+			}
+		}
+		if !busy {
+			return nil
+		}
+		var victim *playbackSession
+		var victimSince time.Time
+		for _, active := range m.sessions {
+			active.mu.Lock()
+			since := active.pausedSince
+			active.mu.Unlock()
+			if since.IsZero() {
+				continue
+			}
+			if victim == nil || since.Before(victimSince) {
+				victim, victimSince = active, since
+			}
+		}
+		m.mu.Unlock()
+		if victim == nil {
+			return errPlaybackBusy
+		}
+		slog.Debug("paused browser playback gives up its slot", "session", victim.token)
+		m.stop(victim.token)
+	}
+}
+
 func (m *browserPlayback) get(token string) (*playbackSession, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -488,7 +651,7 @@ func (s *playbackSession) run(ctx context.Context, ffmpeg, device, path string, 
 	}
 	var lastErr error
 	for _, mode := range modes {
-		ready, err := s.runAttempt(ctx, ffmpeg, mode, playbackArgs(path, s.dir, device, mode, info, s.start))
+		ready, err := s.runAttempt(ctx, ffmpeg, mode, playbackArgs(path, s.dir, device, mode, info, s.start, s.level))
 		if ctx.Err() != nil {
 			return
 		}
@@ -536,7 +699,7 @@ func (s *playbackSession) runAttempt(ctx context.Context, ffmpeg, mode string, a
 	go func() { finished <- cmd.Wait() }()
 	ticker := time.NewTicker(playbackPollInterval)
 	defer ticker.Stop()
-	ready := false
+	ready, ticks := false, 0
 	markReady := func() {
 		if ready {
 			return
@@ -552,8 +715,14 @@ func (s *playbackSession) runAttempt(ctx context.Context, ffmpeg, mode string, a
 		select {
 		case <-ticker.C:
 			markReady()
+			if ticks++; ready && ticks%playbackPaceEvery == 0 {
+				s.pace(cmd.Process)
+			}
 		case err := <-finished:
 			markReady()
+			if ready {
+				s.pace(nil)
+			}
 			if err != nil {
 				return ready, fmt.Errorf("convert browser video: %w: %s", err, strings.TrimSpace(stderr.String()))
 			}
@@ -565,7 +734,114 @@ func (s *playbackSession) runAttempt(ctx context.Context, ffmpeg, mode string, a
 	}
 }
 
-func playbackArgs(path, dir, device, mode string, info playbackInfo, start float64) []string {
+// hlsSegment is one media segment listed in a session's playlist.
+type hlsSegment struct {
+	name       string
+	number     int
+	start, end float64
+}
+
+// readPlaylist returns the segments an FFmpeg HLS playlist lists, with
+// their times on the session's timeline, and whether it has its end tag.
+func readPlaylist(data []byte) ([]hlsSegment, bool) {
+	var segments []hlsSegment
+	duration, at, complete := 0.0, 0.0, false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "#EXTINF:"):
+			value, _, _ := strings.Cut(strings.TrimPrefix(line, "#EXTINF:"), ",")
+			duration, _ = strconv.ParseFloat(value, 64)
+		case line == "#EXT-X-ENDLIST":
+			complete = true
+		case line != "" && !strings.HasPrefix(line, "#"):
+			number, ok := segmentNumber(line)
+			if !ok {
+				continue
+			}
+			segments = append(segments, hlsSegment{name: line, number: number, start: at, end: at + duration})
+			at += duration
+		}
+	}
+	return segments, complete
+}
+
+// segmentNumber returns the number in a segment file name such as
+// segment000012.m4s.
+func segmentNumber(name string) (int, bool) {
+	if !playbackSegmentName.MatchString(name) {
+		return 0, false
+	}
+	number, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "segment"), ".m4s"))
+	return number, err == nil
+}
+
+// pace deletes segments far behind the player and stops or resumes FFmpeg
+// so that it stays between playbackLeadMin and playbackLeadMax seconds
+// ahead of the player without holding more than playbackDiskLimit bytes.
+// A nil process means FFmpeg has finished: pace then only deletes.
+func (s *playbackSession) pace(process *os.Process) {
+	data, err := os.ReadFile(filepath.Join(s.dir, playbackPlaylistName))
+	if err != nil {
+		return
+	}
+	segments, complete := readPlaylist(data)
+	if len(segments) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reached := s.playhead
+	for _, segment := range segments {
+		if segment.number == s.fetched {
+			reached = max(reached, segment.end)
+		}
+	}
+	horizon := s.playhead - playbackKeepBehind
+	for s.pruned < len(segments)-1 && segments[s.pruned].end < horizon {
+		name := segments[s.pruned].name
+		if err := os.Remove(filepath.Join(s.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("delete played segment", "err", err)
+			break
+		}
+		delete(s.sizes, name)
+		s.pruned++
+	}
+	var stored int64
+	for _, segment := range segments[s.pruned:] {
+		size, ok := s.sizes[segment.name]
+		if !ok {
+			if info, err := os.Stat(filepath.Join(s.dir, segment.name)); err == nil {
+				size = info.Size()
+				s.sizes[segment.name] = size
+			}
+		}
+		stored += size
+	}
+	s.kept, s.encoded, s.complete = segments[s.pruned].start, segments[len(segments)-1].end, complete
+	if process == nil {
+		return
+	}
+	lead := s.encoded - reached
+	switch {
+	case !s.held && (lead > playbackLeadMax || stored > playbackDiskLimit):
+		if err := process.Signal(syscall.SIGSTOP); err != nil {
+			slog.Debug("pause browser conversion", "err", err)
+			return
+		}
+		s.held = true
+		slog.Log(context.Background(), loglevel.LevelTrace, "browser conversion waits for the player", "session", s.token, "lead", lead, "bytes", stored)
+	case s.held && lead < playbackLeadMin && stored <= playbackDiskLimit:
+		if err := process.Signal(syscall.SIGCONT); err != nil {
+			slog.Debug("resume browser conversion", "err", err)
+			return
+		}
+		s.held = false
+		slog.Log(context.Background(), loglevel.LevelTrace, "browser conversion resumes", "session", s.token, "lead", lead, "bytes", stored)
+	}
+}
+
+func playbackArgs(path, dir, device, mode string, info playbackInfo, start float64, level playbackLevel) []string {
 	args := []string{"-hide_banner", "-loglevel", "error", "-nostdin", "-y"}
 	if mode == "vaapi" || mode == "vaapi-upload" {
 		args = append(args, "-vaapi_device", device)
@@ -573,7 +849,8 @@ func playbackArgs(path, dir, device, mode string, info playbackInfo, start float
 	if mode == "vaapi" {
 		args = append(args, "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi")
 	}
-	args = append(args, "-ss", strconv.FormatFloat(start, 'f', 3, 64), "-readrate", "1", "-threads", playbackCPUThreads, "-i", path,
+	// No -readrate: the encoder runs ahead and pace holds it back.
+	args = append(args, "-ss", strconv.FormatFloat(start, 'f', 3, 64), "-threads", playbackCPUThreads, "-i", path,
 		"-map", fmt.Sprintf("0:%d", info.Video.Index), "-sn", "-dn", "-map_metadata", "-1")
 	if info.Audio != nil {
 		args = append(args, "-map", fmt.Sprintf("0:%d", info.Audio.Index))
@@ -587,22 +864,24 @@ func playbackArgs(path, dir, device, mode string, info playbackInfo, start float
 	case "copy":
 		args = append(args, "-c:v", "copy")
 	case "vaapi", "vaapi-upload":
-		filter := fmt.Sprintf("scale_vaapi=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12", playbackMaxWidth, playbackMaxHeight)
+		filter := fmt.Sprintf("scale_vaapi=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12", level.Width, level.Height)
 		if mode == "vaapi-upload" {
 			filter = "format=nv12,hwupload," + filter
 		}
-		args = append(args, "-vf", filter, "-c:v", "h264_vaapi", "-profile:v", "high", "-b:v", "6M", "-maxrate", playbackMaxRate, "-bufsize", playbackBufferSize, "-bf", "0")
+		args = append(args, "-vf", filter, "-c:v", "h264_vaapi", "-profile:v", "high", "-b:v", level.Bitrate, "-maxrate", level.MaxRate, "-bufsize", level.BufferSize, "-bf", "0")
 	default:
-		filter := fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1", playbackMaxWidth, playbackMaxHeight)
+		filter := fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1", level.Width, level.Height)
 		args = append(args, "-vf", filter,
-			"-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-maxrate", playbackMaxRate, "-bufsize", playbackBufferSize, "-threads", playbackCPUThreads, "-filter_threads", "1")
+			"-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p", "-maxrate", level.MaxRate, "-bufsize", level.BufferSize, "-threads", playbackCPUThreads, "-filter_threads", "1")
 	}
 	if mode != "copy" {
 		args = append(args, "-force_key_frames", "expr:gte(t,n_forced*"+playbackSegmentTime+")", "-flags", "+cgop")
 	}
-	// Restarting on seek avoids encoding skipped video and bounds disk use.
+	// An EVENT playlist keeps every segment listed, so the player can seek
+	// back into what is still on disk; pace deletes old segments instead of
+	// FFmpeg. A seek beyond the encoder starts a new session.
 	args = append(args, "-f", "hls", "-hls_segment_type", "fmp4", "-hls_time", playbackSegmentTime,
-		"-hls_list_size", "12", "-hls_delete_threshold", "2", "-hls_flags", "delete_segments+temp_file",
+		"-hls_playlist_type", "event", "-hls_list_size", "0", "-hls_flags", "temp_file",
 		"-hls_fmp4_init_filename", playbackInitName, "-hls_segment_filename", filepath.Join(dir, "segment%06d.m4s"), filepath.Join(dir, playbackPlaylistName))
 	return args
 }

@@ -188,6 +188,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 		Library: lib,
 		History: history,
 		Marks:   &media.WatchMarks{},
+		// /tmp is RAM on Fedora; minutes of buffered video belong on disk.
+		PlaybackDir: playbackDir(),
 		OnFileDelete: func() {
 			// Reload so the web UI immediately reflects the deletion.
 			// Do NOT bump SystemUpdateID here — the fsnotify watcher will
@@ -326,4 +328,16 @@ func expandHome(p string) string {
 		return filepath.Join(home, p[2:])
 	}
 	return p
+}
+
+// playbackDir returns the directory for browser conversion buffers:
+// streambox/playback in the user's cache directory, or "" (the system temp
+// directory) when there is none.
+func playbackDir() string {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		slog.Warn("no cache directory for playback buffers; using the temp directory", "err", err)
+		return ""
+	}
+	return filepath.Join(cache, "streambox", "playback")
 }

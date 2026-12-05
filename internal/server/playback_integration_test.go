@@ -52,14 +52,14 @@ func TestPlaybackConversion(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := playbackFixture(t, test.codec, test.audio, "mkv", test.size, "8")
-			m := newBrowserPlayback()
+			m := newBrowserPlayback("")
 			m.device = "/nonexistent-render-device"
 			t.Cleanup(m.close)
 			info, err := m.inspect(context.Background(), path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			session, err := m.start(context.Background(), path, info, test.start, test.force)
+			session, err := m.start(context.Background(), path, info, test.start, test.force, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +99,7 @@ func TestPlaybackConversion(t *testing.T) {
 				t.Errorf("output = %dx%d, want 1920x1080", output.Video.Width, output.Video.Height)
 			}
 			if !session.copy {
-				if _, err := m.start(context.Background(), path, info, 0, true); err != errPlaybackBusy {
+				if _, err := m.start(context.Background(), path, info, 0, true, ""); err != errPlaybackBusy {
 					t.Errorf("second video encode must be rejected: %v", err)
 				}
 			}
@@ -159,7 +159,7 @@ func TestPlaybackHTTPConversion(t *testing.T) {
 	})
 	t.Run("cancelled startup cleans buffer", func(t *testing.T) {
 		path := playbackFixture(t, "mpeg4", "ac3", "mkv", "320x180", "8")
-		m := newBrowserPlayback()
+		m := newBrowserPlayback("")
 		t.Cleanup(m.close)
 		info, err := m.inspect(context.Background(), path)
 		if err != nil {
@@ -167,7 +167,7 @@ func TestPlaybackHTTPConversion(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := m.start(ctx, path, info, 0, false); err == nil {
+		if _, err := m.start(ctx, path, info, 0, false, ""); err == nil {
 			t.Error("cancelled startup should fail")
 		}
 		if len(m.sessions) != 0 {

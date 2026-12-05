@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -104,12 +106,40 @@ func (s *Server) servePlaybackInfo(w http.ResponseWriter, r *http.Request) {
 		// Browsers may play the original file without any FFmpeg installation.
 		info.DirectType = item.MIMEType
 	}
+	levels := make([]levelInfo, 0, len(playbackLevels))
+	for _, level := range playbackLevels {
+		levels = append(levels, levelInfo{level.Name, level.Bits})
+	}
 	writePlayerJSON(w, r, struct {
-		Duration   float64 `json:"duration"`
-		DirectType string  `json:"directType"`
-		DirectURL  string  `json:"directURL"`
-		CanConvert bool    `json:"canConvert"`
-	}{info.Duration, info.DirectType, "/files/" + item.ID, err == nil && s.playback.ffmpeg != "" && info.Duration > 0})
+		Duration   float64     `json:"duration"`
+		Bitrate    float64     `json:"bitrate"`
+		DirectType string      `json:"directType"`
+		DirectURL  string      `json:"directURL"`
+		CanConvert bool        `json:"canConvert"`
+		Levels     []levelInfo `json:"levels"`
+		Speed      float64     `json:"speed"`
+	}{info.Duration, info.Bitrate, info.DirectType, "/files/" + item.ID, err == nil && s.playback.ffmpeg != "" && info.Duration > 0,
+		levels, linkSpeed(r)})
+}
+
+// levelInfo describes a quality level to the player, which picks one.
+type levelInfo struct {
+	Name string `json:"name"`
+	Bits int    `json:"bits"`
+}
+
+// linkSpeedHeader carries the speed, in bits per second, that a relay
+// measured on its link to this server. The player starts at a quality
+// that fits it.
+const linkSpeedHeader = "X-StreamBox-Link-Speed"
+
+// linkSpeed returns the speed a relay reported for the request, or 0.
+func linkSpeed(r *http.Request) float64 {
+	speed, err := strconv.ParseFloat(r.Header.Get(linkSpeedHeader), 64)
+	if err != nil || speed <= 0 || math.IsInf(speed, 0) {
+		return 0
+	}
+	return speed
 }
 
 func (s *Server) servePlaybackStart(w http.ResponseWriter, r *http.Request) {
@@ -120,6 +150,7 @@ func (s *Server) servePlaybackStart(w http.ResponseWriter, r *http.Request) {
 		ID    string  `json:"id"`
 		Start float64 `json:"start"`
 		Force bool    `json:"force"`
+		Level string  `json:"level"`
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
 	decoder.DisallowUnknownFields()
@@ -142,7 +173,11 @@ func (s *Server) servePlaybackStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid playback position", http.StatusBadRequest)
 		return
 	}
-	session, err := s.playback.start(r.Context(), item.Path, info, request.Start, request.Force)
+	if _, ok := findPlaybackLevel(request.Level); !ok {
+		http.Error(w, "unknown playback quality", http.StatusBadRequest)
+		return
+	}
+	session, err := s.playback.start(r.Context(), item.Path, info, request.Start, request.Force, request.Level)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			slog.Log(r.Context(), loglevel.LevelTrace, "browser playback request cancelled", "path", item.Path, "err", err)
@@ -163,12 +198,45 @@ func (s *Server) servePlaybackStart(w http.ResponseWriter, r *http.Request) {
 			s.audit(r, activityWatched, item.Path)
 		}
 	}
+	level := session.level.Name
+	if session.copy {
+		level = "original"
+	}
 	writePlayerJSON(w, r, struct {
 		Token    string  `json:"token"`
 		URL      string  `json:"url"`
 		Duration float64 `json:"duration"`
 		Start    float64 `json:"start"`
-	}{session.token, "/playback/" + session.token + "/" + playbackPlaylistName, info.Duration, session.start})
+		Level    string  `json:"level"`
+	}{session.token, "/playback/" + session.token + "/" + playbackPlaylistName, info.Duration, session.start, level})
+}
+
+// servePlaybackHeartbeat keeps a session alive while the player is open,
+// paused or not, and tells the server where the player is. It answers with
+// the part of the session's timeline that is on disk, so the player can
+// seek inside it without a new session. A session paused for longer than
+// playbackPausedLimit is stopped and answers 410.
+func (s *Server) servePlaybackHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if !playbackMethod(w, r, http.MethodPost) {
+		return
+	}
+	query := r.URL.Query()
+	token := query.Get("token")
+	session, ok := s.playback.get(token)
+	if !ok {
+		http.Error(w, "playback session expired", http.StatusGone)
+		return
+	}
+	at, err := strconv.ParseFloat(query.Get("at"), 64)
+	if err != nil {
+		at = math.NaN()
+	}
+	if !session.heartbeat(at, query.Get("paused") == "1", time.Now()) {
+		s.playback.stop(token)
+		http.Error(w, "playback session expired after a long pause", http.StatusGone)
+		return
+	}
+	writePlayerJSON(w, r, session.buffer())
 }
 
 func (s *Server) servePlaybackStop(w http.ResponseWriter, r *http.Request) {
@@ -219,6 +287,9 @@ func (s *Server) servePlaybackFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "video conversion interrupted", http.StatusServiceUnavailable)
 		return
 	}
+	if number, ok := segmentNumber(parts[1]); ok {
+		session.noteFetched(number)
+	}
 	if parts[1] == playbackPlaylistName {
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		w.Header().Set("Cache-Control", "no-store")
@@ -239,10 +310,11 @@ const uiWatchPage = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <main><div class="heading"><div><p class="eyebrow">NOW PLAYING</p><h1>%s</h1></div><a class="download" href="/files/%s?download=1" download>Download original ↓</a></div>
 <div class="player" id="player">
 <video id="video" playsinline preload="metadata"></video>
+<p class="notice" id="notice" role="status" hidden></p>
 <div class="overlay" id="overlay"><button id="start" class="start" aria-label="Play video">▶</button><p id="status" role="status" aria-live="polite">Preparing your video…</p></div>
 <div class="controls">
-<input id="timeline" class="timeline" type="range" min="0" max="0" step="0.1" value="0" aria-label="Playback position" disabled>
-<div class="control-row"><button id="toggle" aria-label="Play" title="Play / pause (Space)">▶</button><button id="rewind" aria-label="Back 10 seconds" title="Back 10 seconds (←)">↶ 10</button><button id="forward" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">10 ↷</button><span id="time" class="time">0:00 / 0:00</span><div class="spacer"></div><button id="mute" aria-label="Mute" title="Mute (M)">♪</button><input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume"><button id="fullscreen" aria-label="Fullscreen" title="Fullscreen (F)">⛶</button></div>
+<div class="seek"><input id="timeline" class="timeline" type="range" min="0" max="0" step="0.1" value="0" aria-label="Playback position" disabled><div class="buffered-track" aria-hidden="true"><span id="buffered"></span></div></div>
+<div class="control-row"><button id="toggle" aria-label="Play" title="Play / pause (Space)">▶</button><button id="rewind" aria-label="Back 10 seconds" title="Back 10 seconds (←)">↶ 10</button><button id="forward" aria-label="Forward 10 seconds" title="Forward 10 seconds (→)">10 ↷</button><span id="time" class="time">0:00 / 0:00</span><div class="spacer"></div><select id="quality" aria-label="Quality" title="Quality"><option value="auto">Auto</option><option value="original">Original</option><option value="1080p">1080p</option><option value="720p">720p</option><option value="480p">480p</option></select><button id="mute" aria-label="Mute" title="Mute (M)">♪</button><input id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume"><button id="fullscreen" aria-label="Fullscreen" title="Fullscreen (F)">⛶</button></div>
 </div></div>
 <div class="below"><p>Space to pause · ← → to skip · F for fullscreen</p><button id="retry" hidden>Retry playback</button></div>
 </main></body></html>`

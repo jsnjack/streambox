@@ -47,10 +47,13 @@ internal/
                               extended attribute on the file, in memory where
                               the file refuses it.
   server/
-    playback.go               Browser playback HTTP endpoints, embedded player
+    playback.go               Browser playback HTTP endpoints (info, start,
+                              heartbeat, stop, finished), embedded player
                               page and asset serving, conversion shutdown.
-    transcode.go              ffprobe metadata cache, VA-API/software H.264
-                              conversion, paced HLS sessions and buffer cleanup.
+    transcode.go              ffprobe metadata cache, quality levels,
+                              VA-API/software H.264 conversion, HLS sessions
+                              that run ahead under a SIGSTOP/SIGCONT pacer,
+                              segment pruning and buffer cleanup.
     static/                   Player JavaScript/CSS and vendored hls.js 1.7.3
                               with Apache 2.0 license and provenance.
     thumbnails.go             On-demand FFmpeg frame extraction, bounded
@@ -178,14 +181,27 @@ files themselves, not state files.
   directly; compatible H.264 is remuxed, with AAC conversion only when needed.
   Other video uses VA-API hardware decoding/scaling/encoding when a Linux render
   device is present, then software decode + hardware encode, then two-thread
-  `libx264` ultrafast. Encoding fits within 1920×1080 without upscaling. HLS uses
-  fragmented MP4, a paced rolling buffer of 12 segments (~24 s for encodes),
-  and locally embedded hls.js. Seeking starts a new session; copy seeks report
-  the real keyframe position so the player can skip preroll accurately. Pause
-  and page exit stop sessions; idle sessions expire after 1 minute. At most one
-  video encode and two converted sessions run concurrently. `Server.Close`
-  cancels conversions and removes buffers on process shutdown. Browser resume
-  positions and volume live in localStorage, not in server state files.
+  `libx264` ultrafast. Encoding fits within the chosen level (1080p 6M,
+  720p 3M, 480p 1.2M; "original" copies when it can, else 1080p) without
+  upscaling. HLS uses fragmented MP4 in an EVENT playlist and locally embedded
+  hls.js. There is no `-readrate`: `playbackSession.pace` runs every second,
+  SIGSTOPs FFmpeg when it is more than 5 minutes ahead of the newest fetched
+  segment (or holds 1 GiB) and SIGCONTs it below 3 minutes, and deletes
+  segments more than 2 minutes behind the playhead the player reports in its
+  15 s heartbeat (`/ui/playback/heartbeat`, which answers with the kept and
+  encoded range). The player seeks inside that range without a new session;
+  copy seeks report the real keyframe position so the player can skip preroll
+  accurately. Pause keeps the session (15-minute limit); page exit stops it;
+  idle sessions expire after 1 minute. At most one video encode and two
+  converted sessions run concurrently; paused sessions are evicted first.
+  Buffers live in `Config.PlaybackDir` (`~/.cache/streambox/playback`, old
+  `streambox-playback-*` dirs removed at start; tests use the temp dir).
+  `Server.Close` cancels conversions and removes buffers on process
+  shutdown. Browser resume positions, volume and the quality choice live in
+  localStorage, not in server state files. Auto quality (player.js) steps
+  down on a falling buffer under 15 s or a stall, up after a minute above
+  60 s; a relay's measured speed arrives as `X-StreamBox-Link-Speed` and
+  sets the starting level.
 
 - **Playback integration checks.** `go test -tags integration ./internal/server`
   requires FFmpeg/ffprobe and generates synthetic videos to check JPEG frames,

@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBrowserCodecCompatibility(t *testing.T) {
@@ -75,10 +79,17 @@ func TestPlaybackCostAndResolution(t *testing.T) {
 	for _, mode := range []string{"copy", "vaapi", "vaapi-upload", "software"} {
 		t.Run(mode, func(t *testing.T) {
 			info := playbackInfo{Video: videoStream{Index: 1}, Audio: &videoStream{Index: 2, Codec: "ac3"}}
-			args := strings.Join(playbackArgs("/videos/film.mkv", "/buffer", "/dev/dri/renderD128", mode, info, 120), " ")
-			for _, required := range []string{"-readrate 1", "-ss 120.000", "-map 0:1", "-map 0:2", "-c:a aac", "-hls_segment_type fmp4", "delete_segments+temp_file"} {
+			args := strings.Join(playbackArgs("/videos/film.mkv", "/buffer", "/dev/dri/renderD128", mode, info, 120, playbackLevels[0]), " ")
+			for _, required := range []string{"-ss 120.000", "-map 0:1", "-map 0:2", "-c:a aac", "-hls_segment_type fmp4",
+				"-hls_playlist_type event", "-hls_list_size 0", "-hls_flags temp_file"} {
 				if !strings.Contains(args, required) {
 					t.Errorf("missing %q in %s", required, args)
+				}
+			}
+			// The encoder runs ahead of real time; pace holds it back.
+			for _, forbidden := range []string{"-readrate", "delete_segments"} {
+				if strings.Contains(args, forbidden) {
+					t.Errorf("unexpected %q in %s", forbidden, args)
 				}
 			}
 			if mode == "copy" {
@@ -197,7 +208,7 @@ func TestPlaybackAdmission(t *testing.T) {
 			case "closed":
 				m.closed = true
 			}
-			_, err := m.start(context.Background(), "video.mp4", info, start, false)
+			_, err := m.start(context.Background(), "video.mp4", info, start, false, "")
 			if err == nil {
 				t.Fatal("expected admission failure")
 			}
@@ -240,5 +251,233 @@ func TestCloseBrowserPlayback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPlaybackLevels(t *testing.T) {
+	info := playbackInfo{Video: videoStream{Index: 0}}
+	for _, test := range []struct{ level, size, rate string }{
+		{"", "min(1920,iw)", "-maxrate 8M"},
+		{"original", "min(1920,iw)", "-maxrate 8M"},
+		{"1080p", "min(1080,ih)", "-b:v 6M"},
+		{"720p", "min(720,ih)", "-b:v 3M"},
+		{"480p", "min(854,iw)", "-b:v 1200k"},
+	} {
+		t.Run(test.level, func(t *testing.T) {
+			level, ok := findPlaybackLevel(test.level)
+			if !ok {
+				t.Fatal("level not found")
+			}
+			args := strings.Join(playbackArgs("/v.mkv", "/buffer", "/dev/dri/renderD128", "vaapi", info, 0, level), " ")
+			if !strings.Contains(args, test.size) || !strings.Contains(args, test.rate) {
+				t.Errorf("args for %q lack %q or %q: %s", test.level, test.size, test.rate, args)
+			}
+		})
+	}
+	if _, ok := findPlaybackLevel("4k"); ok {
+		t.Error("unknown level accepted")
+	}
+}
+
+func TestReadPlaylist(t *testing.T) {
+	playlist := "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI=\"init.mp4\"\n" +
+		"#EXTINF:2.000000,\nsegment000000.m4s\n#EXTINF:1.500000,\nsegment000001.m4s\n#EXTINF:2.000000,\nsegment000002.m4s\n"
+	segments, complete := readPlaylist([]byte(playlist))
+	if complete || len(segments) != 3 {
+		t.Fatalf("segments = %+v, complete = %v", segments, complete)
+	}
+	if last := segments[2]; last.number != 2 || last.start != 3.5 || last.end != 5.5 {
+		t.Errorf("last segment = %+v", last)
+	}
+	if _, complete := readPlaylist([]byte(playlist + "#EXT-X-ENDLIST\n")); !complete {
+		t.Error("end tag not seen")
+	}
+}
+
+// writeSegments writes a playlist of count two-second segments of size
+// bytes each into dir.
+func writeSegments(t *testing.T, dir string, count, size int, complete bool) {
+	t.Helper()
+	var playlist strings.Builder
+	playlist.WriteString("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n")
+	for i := 0; i < count; i++ {
+		name := fmt.Sprintf("segment%06d.m4s", i)
+		fmt.Fprintf(&playlist, "#EXTINF:2.000000,\n%s\n", name)
+		if err := os.WriteFile(filepath.Join(dir, name), make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if complete {
+		playlist.WriteString("#EXT-X-ENDLIST\n")
+	}
+	if err := os.WriteFile(filepath.Join(dir, playbackPlaylistName), []byte(playlist.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlaybackPacing(t *testing.T) {
+	sleeper := func(t *testing.T) *exec.Cmd {
+		t.Helper()
+		cmd := exec.Command("sleep", "30")
+		if err := cmd.Start(); err != nil {
+			t.Skip("no sleep command:", err)
+		}
+		t.Cleanup(func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		})
+		return cmd
+	}
+	state := func(t *testing.T, pid int) string {
+		t.Helper()
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			t.Skip("no /proc:", err)
+		}
+		fields := strings.Fields(string(data[strings.LastIndexByte(string(data), ')')+1:]))
+		return fields[0]
+	}
+	waitState := func(t *testing.T, pid int, want string) {
+		t.Helper()
+		for i := 0; i < 100; i++ {
+			if state(t, pid) == want {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("process state = %s, want %s", state(t, pid), want)
+	}
+
+	t.Run("stops far ahead and resumes when the player catches up", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSegments(t, dir, 200, 10, false) // 400 s encoded
+		s := &playbackSession{dir: dir, fetched: -1, sizes: map[string]int64{}}
+		cmd := sleeper(t)
+		s.pace(cmd.Process)
+		if !s.held {
+			t.Fatal("400 s ahead of a player at 0 should stop the encoder")
+		}
+		waitState(t, cmd.Process.Pid, "T")
+		s.noteFetched(50) // the player fetched up to 102 s: 298 s ahead, still above the minimum
+		s.pace(cmd.Process)
+		if !s.held {
+			t.Error("resumed while more than three minutes ahead")
+		}
+		s.noteFetched(120) // 242 s fetched: 158 s ahead
+		s.pace(cmd.Process)
+		if s.held {
+			t.Fatal("did not resume less than three minutes ahead")
+		}
+		waitState(t, cmd.Process.Pid, "S")
+	})
+	t.Run("deletes segments two minutes behind the player", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSegments(t, dir, 100, 10, true)
+		s := &playbackSession{dir: dir, fetched: -1, sizes: map[string]int64{}}
+		if !s.heartbeat(150, false, time.Now()) {
+			t.Fatal("heartbeat refused")
+		}
+		s.pace(nil)
+		// Segments ending before 30 s (numbers 0 to 13) go.
+		for i, want := range map[int]bool{0: false, 13: false, 14: true, 99: true} {
+			_, err := os.Stat(filepath.Join(dir, fmt.Sprintf("segment%06d.m4s", i)))
+			if exists := err == nil; exists != want {
+				t.Errorf("segment %d exists = %v, want %v", i, exists, want)
+			}
+		}
+		if buffer := s.buffer(); buffer.Kept != 28 || buffer.Encoded != 200 || !buffer.Complete {
+			t.Errorf("buffer = %+v", buffer)
+		}
+	})
+	t.Run("stops at the disk limit", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSegments(t, dir, 3, 1, false)
+		s := &playbackSession{dir: dir, fetched: -1, sizes: map[string]int64{"segment000000.m4s": playbackDiskLimit}}
+		cmd := sleeper(t)
+		s.pace(cmd.Process)
+		if !s.held {
+			t.Error("did not stop above the disk limit")
+		}
+	})
+}
+
+func TestPlaybackHeartbeat(t *testing.T) {
+	now := time.Now()
+	s := &playbackSession{fetched: -1}
+	if !s.heartbeat(12, true, now) || !s.heartbeat(12, true, now.Add(playbackPausedLimit)) {
+		t.Fatal("paused session expired early")
+	}
+	if s.heartbeat(12, true, now.Add(playbackPausedLimit+time.Second)) {
+		t.Error("paused session outlived the limit")
+	}
+	if !s.heartbeat(13, false, now.Add(time.Hour)) || !s.heartbeat(13, true, now.Add(2*time.Hour)) {
+		t.Error("playing again did not reset the pause")
+	}
+	if s.heartbeat(math.NaN(), false, now); s.playhead != 13 {
+		t.Errorf("playhead = %v after an invalid position", s.playhead)
+	}
+}
+
+func TestPausedSessionGivesUpItsSlot(t *testing.T) {
+	m := &browserPlayback{sessions: make(map[string]*playbackSession)}
+	done := make(chan struct{})
+	close(done)
+	stopped := false
+	m.sessions["paused"] = &playbackSession{token: "paused", dir: t.TempDir(), done: done, cancel: func() { stopped = true }, pausedSince: time.Now()}
+	if err := m.admit(&playbackSession{}); err != nil {
+		t.Fatalf("admit: %v", err)
+	}
+	m.mu.Unlock()
+	if !stopped || len(m.sessions) != 0 {
+		t.Error("the paused encode kept its slot")
+	}
+	m.sessions["playing"] = &playbackSession{token: "playing", done: done, cancel: func() {}}
+	if err := m.admit(&playbackSession{}); !errors.Is(err, errPlaybackBusy) {
+		t.Errorf("admit beside a playing encode = %v", err)
+	}
+}
+
+func TestPlaybackHeartbeatRoute(t *testing.T) {
+	s, _ := cachedPlaybackServer(t)
+	done := make(chan struct{})
+	close(done)
+	session := &playbackSession{token: "live", dir: t.TempDir(), done: done, cancel: func() {}, fetched: -1, kept: 4, encoded: 90}
+	s.playback.sessions["live"] = session
+	w := httptest.NewRecorder()
+	s.mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/ui/playback/heartbeat?token=live&at=42.5&paused=1", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"encoded":90`) {
+		t.Fatalf("heartbeat = %d %s", w.Code, w.Body.String())
+	}
+	if session.playhead != 42.5 || session.pausedSince.IsZero() {
+		t.Errorf("playhead = %v, paused since %v", session.playhead, session.pausedSince)
+	}
+	w = httptest.NewRecorder()
+	s.mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/ui/playback/heartbeat?token=gone", nil))
+	if w.Code != http.StatusGone {
+		t.Errorf("unknown session = %d", w.Code)
+	}
+	w = httptest.NewRecorder()
+	s.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/playback/live/segment000007.m4s", nil))
+	if session.fetched != 7 {
+		t.Errorf("fetched = %d after a segment request", session.fetched)
+	}
+}
+
+func TestNewBrowserPlaybackClearsOldBuffers(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "playback")
+	old := filepath.Join(root, playbackDirPattern+"123")
+	if err := os.MkdirAll(old, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(root, "other")
+	if err := os.WriteFile(keep, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newBrowserPlayback(root)
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("old buffer remains: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Errorf("unrelated file removed: %v", err)
 	}
 }

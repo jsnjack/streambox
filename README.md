@@ -52,7 +52,9 @@ When you run `streambox` it will:
 Open `http://<host>:8080/ui` and select a video. The browser player includes a
 full-video seek bar, volume controls, fullscreen, keyboard shortcuts, and resume
 positions saved in that browser. Press Space to pause, the arrow keys to skip
-10 seconds, M to mute, and F for fullscreen.
+10 seconds, M to mute, and F for fullscreen. A TV remote's play, pause, fast
+forward and rewind keys work too. A light band under the seek bar shows how
+far ahead the browser has buffered.
 
 Install **FFmpeg and ffprobe** on the server for automatic format conversion.
 Browser-compatible MP4 and WebM files play directly. H.264 video in other
@@ -69,13 +71,27 @@ software encoder limited to two threads. Actual real-time performance depends
 on the source video and server hardware.
 
 Converted playback uses locally bundled hls.js; no CDN or JavaScript package
-installation is needed. Streams run at playback speed with a small rolling
-buffer under the system temporary directory. Seeking starts a new stream at
-the chosen position. Pausing, leaving the page, or shutting down the server
-stops conversion and removes its buffer; abandoned sessions expire after one
-minute without requests. One video transcode and up to two converted playback
-sessions may be active at a time. Direct browser and DLNA playback do not use
-these conversion slots.
+installation is needed. Playback favours smoothness over saving traffic: the
+converter runs as fast as it can until it is five minutes ahead of the player,
+then waits until the lead falls below three minutes, and the browser buffers
+up to two minutes (more when the connection allows). Buffers live in
+`~/.cache/streambox/playback` (up to 1 GiB per session, cleared when
+streambox starts); segments more than two minutes behind the player are
+deleted. Pausing keeps the session for up to 15 minutes, so resuming and
+rewinding are instant, and seeking inside what is already converted needs no
+new conversion; a seek further ahead or more than two minutes back starts a
+new one. Leaving the page or shutting down the server stops conversion and
+removes its buffer; abandoned sessions expire after one minute without
+requests. One video transcode and up to two converted playback sessions may be
+active at a time, and a paused session gives up its slot when another video
+needs it. Direct browser and DLNA playback do not use these conversion slots.
+
+The quality menu offers **Auto** (the default), Original, 1080p (6 Mbps),
+720p (3 Mbps) and 480p (1.2 Mbps). Auto starts with the original file, or at
+the level that fits the speed a relay reports, and steps down when the buffer
+falls below 15 seconds and keeps falling, or after a stall; it steps back up
+after a minute with more than a minute buffered and speed to spare. Network
+errors are retried with backoff for up to a minute without progress.
 
 ### Thumbnails
 
