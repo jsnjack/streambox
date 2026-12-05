@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"streambox/internal/gena"
 	"streambox/internal/loglevel"
 	"streambox/internal/media"
 	"streambox/internal/renderer"
@@ -82,7 +83,7 @@ type Server struct {
 	cfg        Config
 	mux        *http.ServeMux
 	updateID   atomic.Int64
-	subs       subscriptions
+	subs       gena.Subscriptions
 	undoMu     sync.Mutex
 	undoBuf    map[string]undoEntry
 	identityMu sync.RWMutex
@@ -130,7 +131,7 @@ func (s *Server) SetUpdateID(id int64) {
 func (s *Server) BumpUpdateID() int64 {
 	id := s.updateID.Add(1)
 	s.markRegenPending()
-	go s.subs.notify(id)
+	go s.subs.Notify(id)
 	return id
 }
 
@@ -309,17 +310,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			// return 412 so the control point re-SUBSCRIBEs (and receives a
 			// fresh initial event with current state).
 			sid := r.Header.Get("SID")
-			if !s.subs.renew(sid) {
+			if !s.subs.Renew(sid) {
 				w.WriteHeader(http.StatusPreconditionFailed)
 				return
 			}
 			w.Header().Set("SID", sid)
-			w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", int(subTimeout.Seconds())))
+			w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", int(gena.Timeout.Seconds())))
 			return
 		}
-		sid := s.subs.add(callback)
+		sid := s.subs.Add(callback)
 		w.Header().Set("SID", sid)
-		w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", int(subTimeout.Seconds())))
+		w.Header().Set("TIMEOUT", fmt.Sprintf("Second-%d", int(gena.Timeout.Seconds())))
 		// The SUBSCRIBE proves a client is alive and acknowledges the current
 		// UUID. Use this as the moment to broadcast byebye for any previously-
 		// used UUIDs — this evicts stale entries on clients (notably LG TVs)
@@ -339,151 +340,16 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		// Send initial event with current SystemUpdateID; drop the sub if the
 		// callback isn't reachable.
 		go func() {
-			if !s.subs.notifyOne(sid, s.updateID.Load()) {
-				s.subs.remove(sid)
+			if !s.subs.NotifyOne(sid, s.updateID.Load()) {
+				s.subs.Remove(sid)
 			}
 		}()
 	case "UNSUBSCRIBE":
-		s.subs.remove(r.Header.Get("SID"))
+		s.subs.Remove(r.Header.Get("SID"))
 		w.WriteHeader(http.StatusOK)
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
-}
-
-// subscriptions tracks active UPnP event subscribers.
-const subTimeout = 1800 * time.Second
-
-var notifyClient = &http.Client{Timeout: 5 * time.Second}
-
-type subscription struct {
-	callback string
-	expiry   time.Time
-	// seq is the next SEQ value to emit on a NOTIFY for this subscription.
-	// Per UPnP eventing spec, SEQ starts at 0 for each new subscription and
-	// increments per-NOTIFY within that subscription.
-	seq int64
-}
-
-type subscriptions struct {
-	mu   sync.Mutex
-	subs map[string]subscription // sid → subscription
-}
-
-func (ss *subscriptions) add(callback string) string {
-	sid := fmt.Sprintf("uuid:streambox-sub-%d", time.Now().UnixNano())
-	ss.mu.Lock()
-	if ss.subs == nil {
-		ss.subs = make(map[string]subscription)
-	}
-	// Purge expired entries while we have the lock.
-	now := time.Now()
-	for id, s := range ss.subs {
-		if now.After(s.expiry) {
-			delete(ss.subs, id)
-		}
-	}
-	ss.subs[sid] = subscription{callback: callback, expiry: now.Add(subTimeout)}
-	ss.mu.Unlock()
-	return sid
-}
-
-// renew extends the timeout on an existing subscription. Returns false if the
-// SID is unknown (expired or evicted) so the caller can reply 412 and force a
-// fresh SUBSCRIBE from the control point.
-func (ss *subscriptions) renew(sid string) bool {
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	s, ok := ss.subs[sid]
-	if !ok {
-		return false
-	}
-	s.expiry = time.Now().Add(subTimeout)
-	ss.subs[sid] = s
-	return true
-}
-
-func (ss *subscriptions) remove(sid string) {
-	ss.mu.Lock()
-	delete(ss.subs, sid)
-	ss.mu.Unlock()
-}
-
-func (ss *subscriptions) notify(updateID int64) {
-	ss.mu.Lock()
-	now := time.Now()
-	active := make(map[string]string, len(ss.subs))
-	for sid, s := range ss.subs {
-		if now.Before(s.expiry) {
-			active[sid] = s.callback
-		} else {
-			delete(ss.subs, sid)
-		}
-	}
-	ss.mu.Unlock()
-	var failed []string
-	for sid := range active {
-		if !ss.notifyOne(sid, updateID) {
-			failed = append(failed, sid)
-		}
-	}
-	if len(failed) > 0 {
-		ss.mu.Lock()
-		for _, sid := range failed {
-			delete(ss.subs, sid)
-		}
-		ss.mu.Unlock()
-	}
-}
-
-// notifyOne sends a SystemUpdateID event to a single subscriber. Returns
-// false if the callback is unreachable so the caller can evict the dead sub;
-// the next time the control point talks to us, renew will 412 and force a
-// clean re-SUBSCRIBE.
-func (ss *subscriptions) notifyOne(sid string, updateID int64) bool {
-	ss.mu.Lock()
-	s, ok := ss.subs[sid]
-	if !ok {
-		ss.mu.Unlock()
-		return false
-	}
-	seq := s.seq
-	s.seq++
-	ss.subs[sid] = s
-	ss.mu.Unlock()
-	body := fmt.Sprintf(
-		`<?xml version="1.0"?>`+
-			`<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">`+
-			`<e:property><SystemUpdateID>%d</SystemUpdateID></e:property>`+
-			`</e:propertyset>`,
-		updateID,
-	)
-	req, err := http.NewRequest("NOTIFY", s.callback, strings.NewReader(body))
-	if err != nil {
-		slog.Warn("event: bad callback URL",
-			slog.String("callback", s.callback),
-			slog.Any("err", err))
-		return false
-	}
-	req.Header.Set("Content-Type", "text/xml")
-	req.Header.Set("NT", "upnp:event")
-	req.Header.Set("NTS", "upnp:propchange")
-	req.Header.Set("SID", sid)
-	req.Header.Set("SEQ", fmt.Sprintf("%d", seq))
-	resp, err := notifyClient.Do(req)
-	if err != nil {
-		slog.Warn("event: NOTIFY failed, evicting subscription",
-			slog.String("callback", s.callback),
-			slog.Any("err", err))
-		return false
-	}
-	if cerr := resp.Body.Close(); cerr != nil {
-		slog.Log(context.Background(), loglevel.LevelTrace, "event: close notify body", "err", cerr)
-	}
-	slog.Debug("event: NOTIFY sent",
-		slog.String("callback", s.callback),
-		slog.String("status", resp.Status))
-	return true
 }
 
 // ----- ContentDirectory:1 SOAP control -----
