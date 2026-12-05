@@ -200,7 +200,11 @@ func TestAccessLog(t *testing.T) {
 			s := newTestServer(t, Config{Library: library, History: &media.WatchHistory{},
 				OnRestartService: func() { close(restarted) }})
 			s.thumbnails = testThumbnails(func(context.Context, string) ([]byte, error) { return testJPEG(t), nil })
-			request := httptest.NewRequest(http.MethodGet, test.target(item), nil)
+			method := http.MethodGet
+			if strings.HasPrefix(test.target(item), "/ui/delete") || test.target(item) == "/ui/restart" {
+				method = http.MethodPost
+			}
+			request := httptest.NewRequest(method, test.target(item), nil)
 			request.Header.Set("User-Agent", "TestTV/1.0")
 			s.logRequests(s.mux).ServeHTTP(httptest.NewRecorder(), request)
 			if test.wantRestart {

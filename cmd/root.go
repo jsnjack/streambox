@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -160,6 +161,11 @@ func runServe(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	adminNetworks, err := parseNetworks(cfg.AdminNetworks)
+	if err != nil {
+		return fmt.Errorf("admin_networks: %w", err)
+	}
+
 	history := &media.WatchHistory{}
 
 	var srv *server.Server
@@ -188,6 +194,8 @@ func runServe(cmd *cobra.Command, args []string) error {
 		Library: lib,
 		History: history,
 		Marks:   &media.WatchMarks{},
+		// Nil keeps the default: this machine's own networks.
+		AdminNetworks: adminNetworks,
 		// /tmp is RAM on Fedora; minutes of buffered video belong on disk.
 		PlaybackDir: playbackDir(),
 		OnFileDelete: func() {
@@ -340,4 +348,25 @@ func playbackDir() string {
 		return ""
 	}
 	return filepath.Join(cache, "streambox", "playback")
+}
+
+// parseNetworks parses CIDR prefixes such as "192.168.1.0/24"; a bare
+// address means that address alone. An empty list gives nil.
+func parseNetworks(values []string) ([]netip.Prefix, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+	networks := make([]netip.Prefix, 0, len(values))
+	for _, value := range values {
+		if addr, err := netip.ParseAddr(value); err == nil {
+			networks = append(networks, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			return nil, fmt.Errorf("%q is not a network such as 192.168.1.0/24", value)
+		}
+		networks = append(networks, prefix.Masked())
+	}
+	return networks, nil
 }

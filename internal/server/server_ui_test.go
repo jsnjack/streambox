@@ -27,7 +27,8 @@ func TestServeUIItemActions(t *testing.T) {
 	wants := []string{
 		`class="download" href="/files/` + item.ID + `?download=1" download>Download</a>`,
 		`class="discard" href="/ui/discard?id=` + item.ID + `">Discard</a>`,
-		`class="del" href="/ui/delete?id=` + item.ID,
+		`class="del" data-id="` + item.ID + `"`,
+		`action="/ui/restart"`,
 		`.actions a.download{display:none}`,
 		`document.addEventListener('touchstart'`,
 	}

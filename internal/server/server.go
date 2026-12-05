@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -62,6 +63,10 @@ type Config struct {
 	OnRegenUUID      func()            // user-triggered regen via web UI
 	OnAutoRegen      func()            // auto-triggered regen on every library change (rate-limited by cooldown)
 	SendByebye       func(uuid string) // multicast ssdp:byebye for an arbitrary UUID
+	// AdminNetworks are the networks whose devices may delete files,
+	// rescan, restart and see the Activity page. Nil means this machine's
+	// own networks (see adminNetworks).
+	AdminNetworks []netip.Prefix
 	// PlaybackDir holds browser conversion buffers; buffers left there by an
 	// earlier run are removed at start. Empty uses the system temp directory.
 	PlaybackDir string
@@ -82,6 +87,7 @@ type Server struct {
 	rootProbes rootProbes
 	watching   watchTracker
 	activity   activityLog
+	access     accessControl
 
 	// Auto-regen state. A library change marks regenPending=true; the next
 	// gate evaluation (BumpUpdateID or the background ticker) fires
@@ -548,7 +554,7 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 		parentCtx = req.ObjectID
 	}
 
-	didl := s.buildDIDL(objs, parentCtx)
+	didl := s.buildDIDL(s.requestBase(r), objs, parentCtx)
 	body := fmt.Sprintf(
 		"<Result>%s</Result><NumberReturned>%d</NumberReturned><TotalMatches>%d</TotalMatches><UpdateID>%d</UpdateID>",
 		escXML(didl), len(objs), total, s.updateID.Load(),
@@ -556,11 +562,13 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 	soapResp(w, "Browse", contentDirNS, body)
 }
 
-// buildDIDL generates a DIDL-Lite XML fragment for the given objects.
-// parentCtx is the ID of the container being browsed; it is used as the
-// parentID attribute so that TV back-navigation works correctly even for
-// virtual containers like "Recent" whose items live elsewhere in the tree.
-func (s *Server) buildDIDL(objs []media.Object, parentCtx string) string {
+// buildDIDL generates a DIDL-Lite XML fragment for the given objects, with
+// media and thumbnail URLs under base (see requestBase), so a TV behind a
+// relay gets links to the relay. parentCtx is the ID of the container being
+// browsed; it is used as the parentID attribute so that TV back-navigation
+// works correctly even for virtual containers like "Recent" whose items
+// live elsewhere in the tree.
+func (s *Server) buildDIDL(base string, objs []media.Object, parentCtx string) string {
 	var sb strings.Builder
 	sb.WriteString(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">`)
 	for _, obj := range objs {
@@ -575,11 +583,11 @@ func (s *Server) buildDIDL(objs []media.Object, parentCtx string) string {
 				o.ID, parentCtx, n, s.updateID.Load(), escXML(o.Title),
 			)
 		case *media.Item:
-			url := fmt.Sprintf("http://%s:%d/files/%s", s.cfg.IP, s.cfg.Port, o.ID)
+			url := base + "/files/" + o.ID
 			proto := fmt.Sprintf("http-get:*:%s:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000", o.MIMEType)
 			art := ""
 			if s.thumbnails != nil {
-				art = fmt.Sprintf(`<upnp:albumArtURI dlna:profileID="JPEG_TN">http://%s:%d%s</upnp:albumArtURI>`, s.cfg.IP, s.cfg.Port, thumbnailPath(o, s.cfg.Marks.Marked(o.Path)))
+				art = fmt.Sprintf(`<upnp:albumArtURI dlna:profileID="JPEG_TN">%s%s</upnp:albumArtURI>`, base, thumbnailPath(o, s.cfg.Marks.Marked(o.Path)))
 			}
 			fmt.Fprintf(&sb,
 				`<item id=%q parentID=%q restricted="1">`+
@@ -684,12 +692,19 @@ func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	ctx := r.Context()
+	admin := s.isAdmin(r)
 	_, err := fmt.Fprint(w, uiHeader)
 	logFprintErr(ctx, "ui: write header", err)
+	topbar := uiViewerTopbar
+	if admin {
+		topbar = uiAdminTopbar
+	}
+	_, err = fmt.Fprint(w, topbar)
+	logFprintErr(ctx, "ui: write top bar", err)
 
-	s.renderSection(ctx, w, "Recently Watched", watched2items(watched), true, true)
-	s.renderSection(ctx, w, "Recent", recent, false, false)
-	s.renderSection(ctx, w, "All", all, false, false)
+	s.renderSection(ctx, w, "Recently Watched", watched2items(watched), true, true, admin)
+	s.renderSection(ctx, w, "Recent", recent, false, false, admin)
+	s.renderSection(ctx, w, "All", all, false, false, admin)
 
 	collapseAll := (len(watched) > 0 || len(recent) > 0) && len(all) > 0
 	_, err = fmt.Fprintf(w, uiInitScript, collapseAll,
@@ -699,7 +714,9 @@ func (s *Server) serveUI(w http.ResponseWriter, r *http.Request) {
 	logFprintErr(ctx, "ui: write footer", err)
 }
 
-func (s *Server) renderSection(ctx context.Context, w http.ResponseWriter, title string, items []*media.Item, showEmpty bool, showDiscard bool) {
+// renderSection writes one section of the library page. Admins also get a
+// Delete button per video.
+func (s *Server) renderSection(ctx context.Context, w http.ResponseWriter, title string, items []*media.Item, showEmpty, showDiscard, admin bool) {
 	slug := strings.ToLower(strings.ReplaceAll(title, " ", "-"))
 	if len(items) == 0 {
 		if showEmpty {
@@ -731,10 +748,14 @@ func (s *Server) renderSection(ctx context.Context, w http.ResponseWriter, title
 		if s.thumbnails != nil {
 			thumbnail = fmt.Sprintf(`<a class="thumbnail" href="/ui/watch?id=%s" aria-label="Watch %s"><img src="%s" alt="" width="96" height="54" loading="lazy" decoding="async" onerror="this.remove()"></a>`, item.ID, escXML(item.Title), thumbnailPath(item, watched))
 		}
+		del := ""
+		if admin {
+			del = fmt.Sprintf(`<button type="button" class="del" data-id="%s" data-title="%s" onclick="inlineDel(event,this)">Delete</button>`, item.ID, escXML(item.Title))
+		}
 		_, err := fmt.Fprintf(w,
 			`<li>%s<div class="item-info"><a class="title" href="/ui/watch?id=%s">%s</a>%s</div>`+
-				`<div class="actions"><a class="download" href="/files/%s?download=1" download>Download</a>%s<a class="del" href="/ui/delete?id=%s" data-title="%s" onclick="return inlineDel(event,this)">Delete</a></div></li>`,
-			thumbnail, item.ID, escXML(item.Title), size, item.ID, discard, item.ID, escXML(item.Title))
+				`<div class="actions"><a class="download" href="/files/%s?download=1" download>Download</a>%s%s</div></li>`,
+			thumbnail, item.ID, escXML(item.Title), size, item.ID, discard, del)
 		logFprintErr(ctx, "ui: write section item", err)
 	}
 	_, err = fmt.Fprint(w, `</ul></div>`)
@@ -758,6 +779,9 @@ func (s *Server) serveWatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) refreshLibrary(w http.ResponseWriter, r *http.Request) {
+	if !s.adminAction(w, r) {
+		return
+	}
 	if s.cfg.OnFileDelete != nil {
 		s.cfg.OnFileDelete()
 	}
@@ -765,6 +789,9 @@ func (s *Server) refreshLibrary(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) restartService(w http.ResponseWriter, r *http.Request) {
+	if !s.adminAction(w, r) {
+		return
+	}
 	// Log before restarting: the access line comes after the reply, and the
 	// restart may stop the process before then.
 	s.audit(r, activityRestart, "")
@@ -777,6 +804,9 @@ func (s *Server) restartService(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) regenUUID(w http.ResponseWriter, r *http.Request) {
+	if !s.adminAction(w, r) {
+		return
+	}
 	if s.cfg.OnRegenUUID != nil {
 		s.cfg.OnRegenUUID()
 	}
@@ -784,7 +814,10 @@ func (s *Server) regenUUID(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteFile(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
+	if !s.adminAction(w, r) {
+		return
+	}
+	id := r.FormValue("id")
 	if id == "" {
 		http.Error(w, "missing id", http.StatusBadRequest)
 		return
@@ -918,16 +951,18 @@ const uiHeader = `<!DOCTYPE html><html><head><meta charset="utf-8">
   .size{color:#555;font-size:.75em}
   .watched{color:#5fbf7a;font-size:.75em}
   .actions{display:flex;align-items:center;gap:.55em;flex-shrink:0}
-  a.download,a.del,a.discard{text-decoration:none;font-size:.85em;white-space:nowrap}
+  a.download,.del,a.discard{text-decoration:none;font-size:.85em;white-space:nowrap}
+  button.del,.del-confirm button{font:inherit;font-size:.85em;background:none;border:0;padding:0;cursor:pointer}
+  form.inline{display:inline;margin:0}
   a.download{display:inline-flex;align-items:center;padding:.35em .6em;border:1px solid #31506b;border-radius:4px;background:#17222c;color:#8cc8ff}
   a.download:hover{color:#c5e5ff;border-color:#6597bd;background:#1b2b38}
-  a.del{color:#e55}
-  a.del:hover{color:#f88}
+  .del{color:#e55}
+  .del:hover{color:#f88}
   a.discard{color:#666}
   a.discard:hover{color:#bbb}
   .del-confirm{display:inline-flex;align-items:center;gap:.3em;font-size:.85em;white-space:nowrap}
-  .del-confirm a.sure{color:#e55;text-decoration:none}
-  .del-confirm a.sure:hover{color:#f88}
+  .del-confirm .sure{color:#e55;text-decoration:none}
+  .del-confirm .sure:hover{color:#f88}
   .del-confirm a.cancel{color:#555;text-decoration:none}
   .del-confirm a.cancel:hover{color:#aaa}
   p.empty{color:#555;font-size:.9em}
@@ -946,16 +981,6 @@ const uiHeader = `<!DOCTYPE html><html><head><meta charset="utf-8">
   }
 </style></head><body>
 <div id="toast"><span id="toast-msg"></span><a class="undo" id="toast-undo" href="#">Undo</a><a class="close-t" id="toast-close" href="#">&#x2715;</a></div>
-<div class="topbar">
-<input id="q" type="search" placeholder="Filter&#x2026; (press / to focus)" autocomplete="off" oninput="filter(this.value)">
-<a class="btn btn-advanced" href="/ui/activity">Activity</a>
-<button class="btn btn-advanced" id="adv-btn" onclick="toggleAdvanced()" type="button">&#x2699; Advanced &#x25be;</button>
-</div>
-<div class="advanced-panel" id="adv-panel">
-<a class="btn btn-refresh" href="/ui/refresh">Rescan Library</a>
-<a class="btn btn-restart" href="/ui/restart">Restart Service</a>
-<a class="btn btn-regen" href="/ui/regen-uuid">Regenerate UUID</a>
-</div>
 <script>
 var q=document.getElementById('q');
 function filter(v){
@@ -982,11 +1007,11 @@ function toggleAdvanced(){
 }
 function inlineDel(e,a){
   e.preventDefault();
-  var href=a.href,title=a.dataset.title||'this file';
-  var conf=document.createElement('span');
-  conf.className='del-confirm';
+  var title=a.dataset.title||'this file';
+  var conf=document.createElement('form');
+  conf.className='del-confirm';conf.method='post';conf.action='/ui/delete?id='+encodeURIComponent(a.dataset.id);
   var msg=document.createTextNode('Delete "'+title+'"?\u00a0');
-  var yes=document.createElement('a');yes.href=href;yes.className='sure';yes.textContent='Yes';
+  var yes=document.createElement('button');yes.type='submit';yes.className='sure';yes.textContent='Yes';
   var sep=document.createTextNode('\u00a0');
   var no=document.createElement('a');no.href='#';no.className='cancel';no.textContent='No';
   no.addEventListener('click',function(e2){e2.preventDefault();conf.replaceWith(a);});
@@ -1029,6 +1054,24 @@ document.addEventListener('keydown',function(e){
   },{passive:true});
 })();
 </script>`
+
+// uiAdminTopbar is the library page's top bar for admins: the filter, the
+// Activity page and the advanced actions, which post forms.
+const uiAdminTopbar = `<div class="topbar">
+<input id="q" type="search" placeholder="Filter&#x2026; (press / to focus)" autocomplete="off" oninput="filter(this.value)">
+<a class="btn btn-advanced" href="/ui/activity">Activity</a>
+<button class="btn btn-advanced" id="adv-btn" onclick="toggleAdvanced()" type="button">&#x2699; Advanced &#x25be;</button>
+</div>
+<div class="advanced-panel" id="adv-panel">
+<form class="inline" method="post" action="/ui/refresh"><button class="btn btn-refresh" type="submit">Rescan Library</button></form>
+<form class="inline" method="post" action="/ui/restart"><button class="btn btn-restart" type="submit">Restart Service</button></form>
+<form class="inline" method="post" action="/ui/regen-uuid"><button class="btn btn-regen" type="submit">Regenerate UUID</button></form>
+</div>`
+
+// uiViewerTopbar is the top bar for viewers, who only browse and play.
+const uiViewerTopbar = `<div class="topbar">
+<input id="q" type="search" placeholder="Filter&#x2026; (press / to focus)" autocomplete="off" oninput="filter(this.value)">
+</div>`
 
 const uiInitScript = `<script>(function(){
   var collapseAll=%v,discardedID=%q,discardedTitle=%q;

@@ -34,6 +34,13 @@ debug = false
 # all video files are moved into media_dir and the subfolder is removed.
 # Useful when a download client places each release in its own folder.
 # flatten = false
+
+# Networks whose devices may delete files, rescan the library, restart the
+# service, regenerate the UUID and see the Activity page. Everyone else,
+# and everyone behind a relay, can only browse, play and download.
+# Default: this machine's own networks (the home LAN, and a VPN that ends on
+# this machine) and loopback.
+# admin_networks = ["192.168.178.0/24", "10.8.0.0/24"]
 `
 
 // Config holds all streambox settings.
@@ -48,7 +55,8 @@ type Config struct {
 	// media_dir and removes the now-empty subfolder. Useful when a downloader
 	// puts each release in its own directory. The folder is only processed once
 	// its contents stop changing (5-second stability window).
-	Flatten bool `toml:"flatten"`
+	Flatten       bool     `toml:"flatten"`
+	AdminNetworks []string `toml:"admin_networks"`
 }
 
 // Defaults returns a Config populated with sensible defaults.

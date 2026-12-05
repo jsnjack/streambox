@@ -287,7 +287,31 @@ recent_buckets = 1
 # Enable verbose debug logging (SSDP discovery, UPnP events, browser playback).
 # Every HTTP request is logged at INFO level regardless; see "Access log".
 debug = false
+
+# Networks whose devices may delete, rescan, restart, regenerate the UUID and
+# see the Activity page (see "Admins and viewers").
+# admin_networks = ["192.168.178.0/24", "10.8.0.0/24"]
 ```
+
+### Admins and viewers
+
+Devices on the **admin networks** see the full web UI: Delete, the Activity
+page and the Advanced panel (Rescan Library, Restart Service, Regenerate
+UUID). Everyone else is a **viewer**: they browse, play, download and mark
+videos watched, but do not see those controls, and the server refuses the
+actions with 403. By default the admin networks are this machine's own
+networks (the home LAN, and a VPN that ends on this machine) plus loopback;
+`admin_networks` replaces that list.
+
+A request that came through a relay or a port forward is always a viewer's,
+even when the relay itself is on an admin network: it carries forwarding
+headers, or its `Host` names an address other than the one streambox
+received it on. The admin actions only accept `POST` from a StreamBox page,
+so a link on another website cannot delete a file.
+
+Links in DLNA listings (videos and thumbnails) use the address the TV
+connected to, taken from its `Host` header, so a TV that reaches streambox
+through a forward gets links that go through the same forward.
 
 ### Installation
  - Using [grm](https://github.com/jsnjack/grm)

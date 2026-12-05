@@ -1,6 +1,7 @@
 package server
 
 import (
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,6 +15,11 @@ func newTestServer(t *testing.T, cfg Config) *Server {
 	t.Helper()
 	if cfg.UUID == "" {
 		cfg.UUID = "initial-uuid"
+	}
+	if cfg.AdminNetworks == nil {
+		// httptest requests come from 192.0.2.1; tests are admins unless
+		// they set other networks.
+		cfg.AdminNetworks = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 	}
 	s := New(cfg)
 	// Tests must not depend on the network or on this host's neighbours.

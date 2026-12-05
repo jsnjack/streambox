@@ -860,6 +860,10 @@ func firstMatch(text string, fragments [][2]string) string {
 }
 
 func (s *Server) serveActivity(w http.ResponseWriter, r *http.Request) {
+	if !s.isAdmin(r) {
+		http.Error(w, "Only devices on the home network can see the Activity page.", http.StatusForbidden)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

@@ -69,6 +69,10 @@ internal/
     watched.go                Decides when a client has played enough of a
                               file to record it in the watch history, and
                               when it has played the end to mark it watched.
+    access.go                 Admins and viewers: admin networks (default:
+                              this machine's networks), relayed-request
+                              detection, POST + same-origin checks for admin
+                              actions, Host-based base URL for DIDL links.
     activity.go               Audit events (watched, finished, downloaded,
                               deleted, restart) to the journal and an
                               in-memory log; per-device traffic, CPU,
@@ -266,6 +270,20 @@ files themselves, not state files.
   a fresh fetch.
 - **Manual "Regenerate UUID" button.** Same flow as auto-regen; kept as an
   emergency lever for stuck clients.
+- **Admins and viewers.** Delete, rescan, restart, regenerate UUID and the
+  Activity page are admin-only (`Server.adminAction`: POST, same origin,
+  `isAdmin`). A request is an admin's when its remote IP is in
+  `AdminNetworks` (nil: loopback plus every up interface's network, re-read
+  each minute) and it is not `relayed`: no `X-StreamBox-Relay`,
+  `X-Forwarded-For` or `Forwarded` header, and a `Host` that is a name or
+  the address the request arrived on. So a relay or port forward on an
+  admin network still makes its users viewers. `newTestServer` makes tests
+  admins (192.0.2.0/24) unless they set `AdminNetworks`.
+- **Host-based DIDL links.** `buildDIDL` takes `requestBase(r)`: `http://`
+  plus the request's validated `Host` (port from the connection when
+  missing), falling back to `cfg.IP:Port`. A relay that keeps the TV's
+  `Host` header therefore needs no rewriting of Browse replies. SSDP
+  `LOCATION` still uses `cfg.IP`.
 - **Fan-out logging via `slog`.** A single multi-handler dispatches each
   record to stderr (INFO or DEBUG depending on `--debug`) and, if
   `--trace` is set, also to `/tmp/streambox.log` at TRACE level. Both
