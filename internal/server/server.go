@@ -56,6 +56,7 @@ type Config struct {
 	IP               string
 	Library          *media.Library
 	History          *media.WatchHistory
+	Marks            *media.WatchMarks // files watched to the end; nil marks none
 	OnFileDelete     func()
 	OnRestartService func()            // called to restart the systemd user service
 	OnRegenUUID      func()            // user-triggered regen via web UI
@@ -148,6 +149,7 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("/ui/playback", s.servePlaybackInfo)
 	s.mux.HandleFunc("/ui/playback/start", s.servePlaybackStart)
 	s.mux.HandleFunc("/ui/playback/stop", s.servePlaybackStop)
+	s.mux.HandleFunc("/ui/playback/finished", s.servePlaybackFinished)
 	s.mux.HandleFunc("/ui", s.serveUI)
 	s.mux.HandleFunc("/ui/watch", s.serveWatch)
 	s.mux.HandleFunc("/ui/delete", s.deleteFile)
@@ -573,7 +575,7 @@ func (s *Server) buildDIDL(objs []media.Object, parentCtx string) string {
 			proto := fmt.Sprintf("http-get:*:%s:DLNA.ORG_OP=01;DLNA.ORG_FLAGS=01700000000000000000000000000000", o.MIMEType)
 			art := ""
 			if s.thumbnails != nil {
-				art = fmt.Sprintf(`<upnp:albumArtURI dlna:profileID="JPEG_TN">http://%s:%d/thumbnails/%s</upnp:albumArtURI>`, s.cfg.IP, s.cfg.Port, o.ID)
+				art = fmt.Sprintf(`<upnp:albumArtURI dlna:profileID="JPEG_TN">http://%s:%d%s</upnp:albumArtURI>`, s.cfg.IP, s.cfg.Port, thumbnailPath(o, s.cfg.Marks.Marked(o.Path)))
 			}
 			fmt.Fprintf(&sb,
 				`<item id=%q parentID=%q restricted="1">`+
@@ -653,12 +655,16 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	if download && r.Method == http.MethodGet {
 		s.audit(r, activityDownloaded, item.Path)
 	}
-	if s.cfg.History != nil && !download {
+	if (s.cfg.History != nil || s.cfg.Marks != nil) && !download {
 		client, size := remoteIP(r), info.Size()
-		w = &countingWriter{ResponseWriter: w, onWrite: func(n int) {
-			if s.watching.add(client, item.ID, size, int64(n), time.Now()) {
+		w = &countingWriter{ResponseWriter: w, onWrite: func(offset int64, n int) {
+			started, finished := s.watching.add(client, item.ID, size, offset, int64(n), time.Now())
+			if started && s.cfg.History != nil {
 				s.cfg.History.Record(item)
 				s.audit(r, activityWatched, item.Path)
+			}
+			if finished {
+				s.markWatched(r, item)
 			}
 		}}
 	}
@@ -709,13 +715,17 @@ func (s *Server) renderSection(ctx context.Context, w http.ResponseWriter, title
 		if item.Size > 0 {
 			size = fmt.Sprintf(`<span class="size">%s</span>`, fmtSize(item.Size))
 		}
+		watched := s.cfg.Marks.Marked(item.Path)
+		if watched {
+			size += `<span class="watched">✓ Watched</span>`
+		}
 		discard := ""
 		if showDiscard {
 			discard = fmt.Sprintf(`<a class="discard" href="/ui/discard?id=%s">Discard</a>`, item.ID)
 		}
 		thumbnail := ""
 		if s.thumbnails != nil {
-			thumbnail = fmt.Sprintf(`<a class="thumbnail" href="/ui/watch?id=%s" aria-label="Watch %s"><img src="/thumbnails/%s" alt="" width="96" height="54" loading="lazy" decoding="async" onerror="this.remove()"></a>`, item.ID, escXML(item.Title), item.ID)
+			thumbnail = fmt.Sprintf(`<a class="thumbnail" href="/ui/watch?id=%s" aria-label="Watch %s"><img src="%s" alt="" width="96" height="54" loading="lazy" decoding="async" onerror="this.remove()"></a>`, item.ID, escXML(item.Title), thumbnailPath(item, watched))
 		}
 		_, err := fmt.Fprintf(w,
 			`<li>%s<div class="item-info"><a class="title" href="/ui/watch?id=%s">%s</a>%s</div>`+
@@ -902,6 +912,7 @@ const uiHeader = `<!DOCTYPE html><html><head><meta charset="utf-8">
   a.title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#eee;text-decoration:none}
   a.title:hover{color:#fff;text-decoration:underline}
   .size{color:#555;font-size:.75em}
+  .watched{color:#5fbf7a;font-size:.75em}
   .actions{display:flex;align-items:center;gap:.55em;flex-shrink:0}
   a.download,a.del,a.discard{text-decoration:none;font-size:.85em;white-space:nowrap}
   a.download{display:inline-flex;align-items:center;padding:.35em .6em;border:1px solid #31506b;border-radius:4px;background:#17222c;color:#8cc8ff}

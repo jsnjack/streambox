@@ -27,7 +27,11 @@ const (
 	thumbnailFeatures = "DLNA.ORG_PN=JPEG_TN;DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=00F00000000000000000000000000000"
 	// thumbnailVersion is part of the ETag. Bump it when the image content
 	// changes so browsers that revalidate a cached thumbnail fetch the new one.
-	thumbnailVersion = 2
+	thumbnailVersion = 3
+	// thumbnailWatchedSuffix ends the thumbnail path of a file watched to the
+	// end. TVs cache thumbnails by URL, so a new URL makes them fetch the
+	// image with the watched badge. Both paths serve the current state.
+	thumbnailWatchedSuffix = "/watched"
 )
 
 type thumbnailEntry struct {
@@ -39,7 +43,10 @@ type thumbnailEntry struct {
 	retryAt time.Time
 }
 
-// Cache failures too: one video appears in several web and DLNA listings.
+// thumbnailCache holds video frames without badges, which serveThumbnail
+// draws on every request because the watched state changes without the
+// file. Cache failures too: one video appears in several web and DLNA
+// listings.
 type thumbnailCache struct {
 	mu       sync.Mutex
 	entries  map[string]*list.Element
@@ -58,11 +65,7 @@ func newThumbnailCache() *thumbnailCache {
 		entries: make(map[string]*list.Element),
 		gate:    make(chan struct{}, 1),
 		generate: func(ctx context.Context, path string) ([]byte, error) {
-			data, err := extractThumbnail(ctx, ffmpeg, path)
-			if err != nil {
-				return nil, err
-			}
-			return labelThumbnail(data, media.EpisodeCode(filepath.Base(path)))
+			return extractThumbnail(ctx, ffmpeg, path)
 		},
 	}
 }
@@ -134,7 +137,10 @@ func extractThumbnail(ctx context.Context, ffmpeg, path string) ([]byte, error) 
 			"-hide_banner", "-loglevel", "error", "-nostdin",
 			"-ss", seek, "-threads", "1", "-i", path,
 			"-map", "0:v:0", "-frames:v", "1", "-an", "-sn",
-			"-vf", fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease,setsar=1", thumbnailSize, thumbnailSize),
+			// Frames wider than 16:9 are padded to 16:9 with black bars, so
+			// the centre square that TVs keep, and the badges in it, are at
+			// least 90 pixels high (see badgeThumbnail).
+			"-vf", fmt.Sprintf(`scale=%d:%d:force_original_aspect_ratio=decrease,pad=iw:max(ih\,iw*9/16):(ow-iw)/2:(oh-ih)/2,setsar=1`, thumbnailSize, thumbnailSize),
 			"-threads", "1", "-filter_threads", "1", "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "3",
 			"-f", "image2pipe", "pipe:1")
 		var stderr processLog
@@ -171,7 +177,9 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	obj, ok := s.cfg.Library.Get(strings.TrimPrefix(r.URL.Path, "/thumbnails/"))
+	id := strings.TrimPrefix(r.URL.Path, "/thumbnails/")
+	id = strings.TrimSuffix(id, thumbnailWatchedSuffix)
+	obj, ok := s.cfg.Library.Get(id)
 	item, isItem := obj.(*media.Item)
 	if !ok || !isItem {
 		http.NotFound(w, r)
@@ -188,16 +196,39 @@ func (s *Server) serveThumbnail(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := s.thumbnails.get(r.Context(), item.Path, info)
+	frame, err := s.thumbnails.get(r.Context(), item.Path, info)
 	if err != nil {
 		slog.Log(r.Context(), loglevel.LevelTrace, "serve thumbnail", "path", item.Path, "err", err)
 		http.Error(w, "thumbnail unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	watched := s.cfg.Marks.Marked(item.Path)
+	data, err := badgeThumbnail(frame, media.EpisodeCode(filepath.Base(item.Path)), watched)
+	if err != nil {
+		slog.Warn("draw thumbnail badges", "path", item.Path, "err", err)
+		http.Error(w, "thumbnail unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	state := ""
+	if watched {
+		state = "-watched"
+	}
 	w.Header().Set("Content-Type", "image/jpeg")
 	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d-%d-v%d"`, item.ID, info.Size(), info.ModTime().UnixNano(), thumbnailVersion))
+	w.Header().Set("ETag", fmt.Sprintf(`"%s-%d-%d-v%d%s"`, item.ID, info.Size(), info.ModTime().UnixNano(), thumbnailVersion, state))
 	w.Header().Set("transferMode.dlna.org", "Interactive")
 	w.Header().Set("contentFeatures.dlna.org", thumbnailFeatures)
-	http.ServeContent(w, r, "thumbnail.jpg", info.ModTime(), bytes.NewReader(data))
+	// A zero time sends no Last-Modified: marking a file watched changes its
+	// thumbnail but not its modification time, so If-Modified-Since would
+	// answer 304 with the old image. Clients revalidate with the ETag.
+	http.ServeContent(w, r, "thumbnail.jpg", time.Time{}, bytes.NewReader(data))
+}
+
+// thumbnailPath returns the URL path of an item's thumbnail, which differs
+// once the item is watched to the end.
+func thumbnailPath(item *media.Item, watched bool) string {
+	if watched {
+		return "/thumbnails/" + item.ID + thumbnailWatchedSuffix
+	}
+	return "/thumbnails/" + item.ID
 }

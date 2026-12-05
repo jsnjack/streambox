@@ -187,6 +187,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		IP:      ip,
 		Library: lib,
 		History: history,
+		Marks:   &media.WatchMarks{},
 		OnFileDelete: func() {
 			// Reload so the web UI immediately reflects the deletion.
 			// Do NOT bump SystemUpdateID here — the fsnotify watcher will

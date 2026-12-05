@@ -5,11 +5,16 @@ package server
 import (
 	"bytes"
 	"context"
+	"image"
 	"image/jpeg"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"streambox/internal/media"
 )
 
 func TestExtractThumbnail(t *testing.T) {
@@ -26,6 +31,8 @@ func TestExtractThumbnail(t *testing.T) {
 	}{
 		{name: "short clip falls back to start", size: "320x180", duration: "1", width: 160, height: 90},
 		{name: "portrait frame fits JPEG_TN", size: "240x400", duration: "6", width: 96, height: 160},
+		{name: "wide frame is padded to 16:9", size: "478x200", duration: "6", width: 160, height: 90},
+		{name: "4:3 frame keeps its shape", size: "320x240", duration: "6", width: 160, height: 120},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "-video with spaces.mp4")
@@ -50,8 +57,9 @@ func TestExtractThumbnail(t *testing.T) {
 			}
 		})
 	}
-	t.Run("episode file gets a badge", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "Show.S01E02.mp4")
+	t.Run("episode file gets its badges", func(t *testing.T) {
+		directory := t.TempDir()
+		path := filepath.Join(directory, "Show.S01E02.mp4")
 		ctx, cancel := context.WithTimeout(context.Background(), thumbnailTimeout)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, ffmpeg, "-hide_banner", "-loglevel", "error",
@@ -60,20 +68,42 @@ func TestExtractThumbnail(t *testing.T) {
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("create test video: %v: %s", err, output)
 		}
-		cache := newThumbnailCache()
-		if cache == nil {
-			t.Fatal("thumbnail cache disabled")
-		}
-		data, err := cache.generate(ctx, path)
+		library, err := media.NewLibrary(directory, 0, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
-		frame, err := jpeg.Decode(bytes.NewReader(data))
-		if err != nil {
-			t.Fatalf("decode frame: %v", err)
+		marks := &media.WatchMarks{}
+		s := newTestServer(t, Config{Library: library, Marks: marks})
+		if s.thumbnails == nil {
+			t.Fatal("thumbnail cache disabled")
 		}
-		if brightPixels(frame) == 0 {
+		item := library.AllItems()[0]
+		fetch := func() image.Image {
+			t.Helper()
+			response := httptest.NewRecorder()
+			s.mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, thumbnailPath(item, marks.Marked(item.Path)), nil))
+			if response.Code != http.StatusOK {
+				t.Fatalf("status = %d: %s", response.Code, response.Body.String())
+			}
+			frame, err := jpeg.Decode(response.Body)
+			if err != nil {
+				t.Fatalf("decode thumbnail: %v", err)
+			}
+			return frame
+		}
+		frame := fetch()
+		if countPixels(frame, frame.Bounds(), isWhite) == 0 {
 			t.Error("episode thumbnail has no badge")
+		}
+		if countPixels(frame, frame.Bounds(), isGreen) != 0 {
+			t.Error("unwatched thumbnail has a watched badge")
+		}
+		marks.Mark(item.Path)
+		if path := thumbnailPath(item, marks.Marked(item.Path)); path != "/thumbnails/"+item.ID+thumbnailWatchedSuffix {
+			t.Errorf("watched thumbnail path = %q", path)
+		}
+		if frame := fetch(); countPixels(frame, frame.Bounds(), isGreen) == 0 {
+			t.Error("watched thumbnail has no watched badge")
 		}
 	})
 	for _, name := range []string{"corrupt video", "missing video", "cancelled generation"} {

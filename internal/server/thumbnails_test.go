@@ -39,12 +39,13 @@ func testJPEG(t *testing.T) []byte {
 }
 
 func TestServeThumbnail(t *testing.T) {
-	for _, name := range []string{"GET", "HEAD", "range", "conditional", "unknown ID", "container", "deleted source", "disabled", "generation failure", "POST"} {
+	for _, name := range []string{"GET", "HEAD", "range", "conditional", "unknown ID", "container", "deleted source", "disabled", "generation failure", "POST", "watched", "watched path of an unwatched file", "unknown suffix"} {
 		t.Run(name, func(t *testing.T) {
 			library := testLibrary(t)
 			item := library.AllItems()[0]
 			history := &media.WatchHistory{}
-			s := newTestServer(t, Config{Library: library, History: history})
+			marks := &media.WatchMarks{}
+			s := newTestServer(t, Config{Library: library, History: history, Marks: marks})
 			jpegData := testJPEG(t)
 			calls := 0
 			s.thumbnails = testThumbnails(func(context.Context, string) ([]byte, error) {
@@ -54,8 +55,15 @@ func TestServeThumbnail(t *testing.T) {
 				}
 				return jpegData, nil
 			})
-			method, id, wantStatus := http.MethodGet, item.ID, http.StatusOK
+			method, id, suffix, wantStatus := http.MethodGet, item.ID, "", http.StatusOK
 			switch name {
+			case "watched":
+				marks.Mark(item.Path)
+				suffix = thumbnailWatchedSuffix
+			case "watched path of an unwatched file":
+				suffix = thumbnailWatchedSuffix
+			case "unknown suffix":
+				suffix, wantStatus = "/other", http.StatusNotFound
 			case "HEAD":
 				method = http.MethodHead
 			case "range":
@@ -78,7 +86,7 @@ func TestServeThumbnail(t *testing.T) {
 			case "POST":
 				method, wantStatus = http.MethodPost, http.StatusMethodNotAllowed
 			}
-			request := httptest.NewRequest(method, "/thumbnails/"+id, nil)
+			request := httptest.NewRequest(method, "/thumbnails/"+id+suffix, nil)
 			if name == "range" {
 				request.Header.Set("Range", "bytes=0-9")
 			}
@@ -92,8 +100,21 @@ func TestServeThumbnail(t *testing.T) {
 			if response.Code != wantStatus {
 				t.Fatalf("status = %d, want %d: %s", response.Code, wantStatus, response.Body.String())
 			}
-			if name == "GET" && !bytes.Equal(response.Body.Bytes(), jpegData) {
+			// A file without an episode code or watched mark has no badges,
+			// and both paths serve the file's current state.
+			if (name == "GET" || name == "watched path of an unwatched file") && !bytes.Equal(response.Body.Bytes(), jpegData) {
 				t.Error("response does not contain the generated JPEG")
+			}
+			if name == "watched" {
+				if bytes.Equal(response.Body.Bytes(), jpegData) {
+					t.Error("watched thumbnail has no badge")
+				}
+				if etag := response.Header().Get("ETag"); !strings.HasSuffix(etag, `-watched"`) {
+					t.Errorf("ETag = %s, want the watched state in it", etag)
+				}
+			}
+			if got := response.Header().Get("Last-Modified"); got != "" {
+				t.Errorf("Last-Modified = %q: If-Modified-Since would hide a new watched badge", got)
 			}
 			if (name == "HEAD" || name == "conditional") && response.Body.Len() != 0 {
 				t.Error("response must have no body")
@@ -120,13 +141,22 @@ func TestServeThumbnail(t *testing.T) {
 }
 
 func TestThumbnailListings(t *testing.T) {
-	for _, enabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+	for _, test := range []struct{ enabled, watched bool }{{true, false}, {false, false}, {true, true}} {
+		enabled := test.enabled
+		t.Run(fmt.Sprintf("enabled=%t,watched=%t", enabled, test.watched), func(t *testing.T) {
 			library := testLibrary(t)
 			item := library.AllItems()[0]
 			history := &media.WatchHistory{}
 			history.Record(item)
-			s := newTestServer(t, Config{Library: library, History: history, IP: "192.0.2.1", Port: 8080})
+			marks := &media.WatchMarks{}
+			if test.watched {
+				marks.Mark(item.Path)
+			}
+			path := "/thumbnails/" + item.ID
+			if test.watched {
+				path += thumbnailWatchedSuffix
+			}
+			s := newTestServer(t, Config{Library: library, History: history, Marks: marks, IP: "192.0.2.1", Port: 8080})
 			s.thumbnails = nil
 			if enabled {
 				s.thumbnails = testThumbnails(func(context.Context, string) ([]byte, error) {
@@ -150,7 +180,7 @@ func TestThumbnailListings(t *testing.T) {
 				t.Fatalf("unexpected DIDL: %+v", didl)
 			}
 			art := didl.Items[0].Art
-			if enabled && (art.URL != "http://192.0.2.1:8080/thumbnails/"+item.ID || art.Profile != "JPEG_TN") {
+			if enabled && (art.URL != "http://192.0.2.1:8080"+path || art.Profile != "JPEG_TN") {
 				t.Errorf("unexpected album art: %+v", art)
 			}
 			if !enabled && art.URL != "" {
@@ -158,13 +188,17 @@ func TestThumbnailListings(t *testing.T) {
 			}
 			response := httptest.NewRecorder()
 			s.mux.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/ui", nil))
-			got := strings.Count(response.Body.String(), `src="/thumbnails/`+item.ID+`"`)
+			got := strings.Count(response.Body.String(), `src="`+path+`"`)
 			want := 0
 			if enabled {
 				want = 2 // All and Recently Watched share the same endpoint.
 			}
 			if got != want {
 				t.Errorf("UI thumbnail count = %d, want %d", got, want)
+			}
+			tags := strings.Count(response.Body.String(), `<span class="watched">`)
+			if want := map[bool]int{true: 2, false: 0}[test.watched]; tags != want {
+				t.Errorf("UI watched tags = %d, want %d", tags, want)
 			}
 		})
 	}

@@ -1,7 +1,11 @@
 package server
 
 import (
+	"bytes"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -10,10 +14,12 @@ import (
 
 func TestWatchTrackerAdd(t *testing.T) {
 	type delivery struct {
-		client string
-		bytes  int64
-		after  time.Duration
-		want   bool
+		client       string
+		offset       int64
+		bytes        int64
+		after        time.Duration
+		want         bool // started: recorded in the watch history
+		wantFinished bool
 	}
 	const mib = 1 << 20
 	tests := []struct {
@@ -69,6 +75,61 @@ func TestWatchTrackerAdd(t *testing.T) {
 				{client: "a", bytes: 40 * mib, after: watchWindow + time.Second, want: true},
 			},
 		},
+		{
+			name: "playing through the last tenth finishes once",
+			size: 1000 * mib,
+			deliveries: []delivery{
+				{client: "a", offset: 0, bytes: 40 * mib, want: true},
+				{client: "a", offset: 880 * mib, bytes: 30 * mib},
+				{client: "a", offset: 910 * mib, bytes: 22 * mib, wantFinished: true},
+				{client: "a", offset: 932 * mib, bytes: 68 * mib},
+			},
+		},
+		{
+			name: "bytes before the last tenth do not finish",
+			size: 1000 * mib,
+			deliveries: []delivery{
+				{client: "a", offset: 0, bytes: 899 * mib, want: true},
+			},
+		},
+		{
+			name: "an index read at the end does not finish",
+			size: 4096 * mib,
+			deliveries: []delivery{
+				{client: "a", offset: 4090 * mib, bytes: 6 * mib},
+				{client: "a", offset: 0, bytes: 40 * mib, want: true},
+			},
+		},
+		{
+			name: "seeking near the end and playing a minute finishes",
+			size: 4096 * mib,
+			deliveries: []delivery{
+				{client: "a", offset: 4000 * mib, bytes: 32 * mib, want: true, wantFinished: true},
+			},
+		},
+		{
+			name: "small files finish after half of the last tenth",
+			size: 100,
+			deliveries: []delivery{
+				{client: "a", offset: 90, bytes: 4},
+				{client: "a", offset: 94, bytes: 1, wantFinished: true},
+			},
+		},
+		{
+			name: "an unknown offset does not finish",
+			size: 100,
+			deliveries: []delivery{
+				{client: "a", offset: -1, bytes: 100, want: true},
+			},
+		},
+		{
+			name: "clients finish separately",
+			size: 1000 * mib,
+			deliveries: []delivery{
+				{client: "a", offset: 900 * mib, bytes: 20 * mib},
+				{client: "b", offset: 920 * mib, bytes: 20 * mib},
+			},
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -76,8 +137,9 @@ func TestWatchTrackerAdd(t *testing.T) {
 			now := time.Unix(1_700_000_000, 0)
 			for i, d := range test.deliveries {
 				now = now.Add(d.after)
-				if got := tracker.add(d.client, "item", test.size, d.bytes, now); got != d.want {
-					t.Errorf("delivery %d: watched = %v, want %v", i, got, d.want)
+				started, finished := tracker.add(d.client, "item", test.size, d.offset, d.bytes, now)
+				if started != d.want || finished != d.wantFinished {
+					t.Errorf("delivery %d: started, finished = %v, %v, want %v, %v", i, started, finished, d.want, d.wantFinished)
 				}
 			}
 		})
@@ -168,11 +230,125 @@ func TestWatchTrackerFirst(t *testing.T) {
 	}
 	t.Run("file already watched over DLNA does not count again", func(t *testing.T) {
 		var tracker watchTracker
-		if !tracker.add("192.0.2.1", "item", 10, 10, start) {
+		if started, _ := tracker.add("192.0.2.1", "item", 10, 0, 10, start); !started {
 			t.Fatal("add did not record the file")
 		}
 		if tracker.first("192.0.2.1", "item", start.Add(time.Minute)) {
 			t.Error("browser start counted a file the device already watched")
 		}
 	})
+}
+
+// testLibraryOf returns a library holding one video of the given size.
+func testLibraryOf(t *testing.T, size int) *media.Library {
+	t.Helper()
+	directory := t.TempDir()
+	if err := os.WriteFile(filepath.Join(directory, "Show S01E02.mkv"), bytes.Repeat([]byte("v"), size), 0o600); err != nil {
+		t.Fatalf("write test video: %v", err)
+	}
+	library, err := media.NewLibrary(directory, 0, 1)
+	if err != nil {
+		t.Fatalf("build test library: %v", err)
+	}
+	return library
+}
+
+func TestServeFileMarksWatched(t *testing.T) {
+	type request struct{ method, rangeHeader, query string }
+	tests := []struct {
+		name     string
+		requests []request
+		want     bool
+	}{
+		{name: "a full GET marks", requests: []request{{method: "GET"}}, want: true},
+		{name: "a range over the last tenth marks", requests: []request{{method: "GET", rangeHeader: "bytes=900-"}}, want: true},
+		{name: "ranges over the last tenth add up", requests: []request{
+			{method: "GET", rangeHeader: "bytes=900-929"},
+			{method: "GET", rangeHeader: "bytes=930-949"},
+		}, want: true},
+		{name: "a short read at the end does not mark", requests: []request{{method: "GET", rangeHeader: "bytes=990-"}}, want: false},
+		{name: "the start of the file does not mark", requests: []request{{method: "GET", rangeHeader: "bytes=0-899"}}, want: false},
+		{name: "HEAD does not mark", requests: []request{{method: "HEAD"}}, want: false},
+		{name: "a download does not mark", requests: []request{{method: "GET", query: "?download=1"}}, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			library := testLibraryOf(t, 1000)
+			marks := &media.WatchMarks{}
+			s := newTestServer(t, Config{Library: library, Marks: marks})
+			item := library.AllItems()[0]
+			for _, req := range test.requests {
+				r := httptest.NewRequest(req.method, "/files/"+item.ID+req.query, nil)
+				if req.rangeHeader != "" {
+					r.Header.Set("Range", req.rangeHeader)
+				}
+				s.mux.ServeHTTP(httptest.NewRecorder(), r)
+			}
+			if got := marks.Marked(item.Path); got != test.want {
+				t.Errorf("marked = %v, want %v", got, test.want)
+			}
+			finished := 0
+			for _, event := range s.activity.events {
+				if event.kind == activityFinished {
+					finished++
+				}
+			}
+			if want := map[bool]int{true: 1, false: 0}[test.want]; finished != want {
+				t.Errorf("finished events = %d, want %d", finished, want)
+			}
+		})
+	}
+}
+
+func TestServePlaybackFinished(t *testing.T) {
+	for _, test := range []struct {
+		name, method, id string
+		wantStatus       int
+		wantMarked       bool
+	}{
+		{name: "POST marks", method: http.MethodPost, wantStatus: http.StatusNoContent, wantMarked: true},
+		{name: "GET is refused", method: http.MethodGet, wantStatus: http.StatusMethodNotAllowed},
+		{name: "unknown ID", method: http.MethodPost, id: "unknown", wantStatus: http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			library := testLibraryOf(t, 1000)
+			marks := &media.WatchMarks{}
+			s := newTestServer(t, Config{Library: library, Marks: marks})
+			item := library.AllItems()[0]
+			id := test.id
+			if id == "" {
+				id = item.ID
+			}
+			response := httptest.NewRecorder()
+			s.mux.ServeHTTP(response, httptest.NewRequest(test.method, "/ui/playback/finished?id="+id, nil))
+			if response.Code != test.wantStatus {
+				t.Fatalf("status = %d, want %d", response.Code, test.wantStatus)
+			}
+			if got := marks.Marked(item.Path); got != test.wantMarked {
+				t.Errorf("marked = %v, want %v", got, test.wantMarked)
+			}
+		})
+	}
+}
+
+func TestBodyOffset(t *testing.T) {
+	for _, test := range []struct {
+		code         int
+		contentRange string
+		want         int64
+	}{
+		{code: http.StatusOK, want: 0},
+		{code: http.StatusPartialContent, contentRange: "bytes 900-999/1000", want: 900},
+		{code: http.StatusPartialContent, want: -1}, // multipart: no Content-Range
+		{code: http.StatusRequestedRangeNotSatisfiable, contentRange: "bytes */1000", want: -1},
+		{code: http.StatusNotModified, want: -1},
+	} {
+		header := http.Header{}
+		if test.contentRange != "" {
+			header.Set("Content-Range", test.contentRange)
+		}
+		if got := bodyOffset(test.code, header); got != test.want {
+			t.Errorf("bodyOffset(%d, %q) = %d, want %d", test.code, test.contentRange, got, test.want)
+		}
+	}
 }

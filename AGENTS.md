@@ -43,6 +43,9 @@ internal/
                               newly-detected subfolders into the root once
                               the subfolder's contents stop changing.
     history.go                Bounded watch history with undo buffer.
+    marks.go                  Watched-to-the-end marks: a user.streambox.watched
+                              extended attribute on the file, in memory where
+                              the file refuses it.
   server/
     playback.go               Browser playback HTTP endpoints, embedded player
                               page and asset serving, conversion shutdown.
@@ -52,19 +55,22 @@ internal/
                               with Apache 2.0 license and provenance.
     thumbnails.go             On-demand FFmpeg frame extraction, bounded
                               in-memory LRU cache, JPEG_TN HTTP endpoint.
-    thumbnail_label.go        Draws the SxxEyy episode badge onto a
-                              thumbnail with a built-in 5×7 bitmap font.
+    thumbnail_label.go        Draws the episode badge and the watched tick
+                              onto a thumbnail with a built-in bitmap font,
+                              inside the centre square that TVs keep.
     clients.go                Client family detection (Samsung by User-Agent),
                               remembered per IP for requests without one.
     diagnostics.go            Request logging middleware: INFO access line
                               per request (trace adds headers, SOAP bodies,
                               chunking) and the root-Browse loop warning.
     watched.go                Decides when a client has played enough of a
-                              file to record it in the watch history.
-    activity.go               Audit events (watched, downloaded, deleted,
-                              restart) to the journal and an in-memory log;
-                              per-device traffic, CPU, hostname and MAC;
-                              live streams; conversions; /ui/activity page.
+                              file to record it in the watch history, and
+                              when it has played the end to mark it watched.
+    activity.go               Audit events (watched, finished, downloaded,
+                              deleted, restart) to the journal and an
+                              in-memory log; per-device traffic, CPU,
+                              hostname and MAC; live streams; conversions;
+                              /ui/activity page.
     usage.go                  CPU time of helper processes (ProcessState,
                               /proc/<pid>/stat) and of streambox (getrusage).
     server.go                 UPnP device + service descriptors,
@@ -97,9 +103,12 @@ internal/
    and streams the file with `http.ServeContent` (range support, MIME, DLNA
    headers). It records the file in `WatchHistory` once one client has
    received 32 MiB of it, or half of a smaller file, within 10 minutes, so
-   HEAD requests, browse previews and index reads do not count. File IDs are
-   stable hashes of the on-disk path — survive restarts so partial playback
-   can resume.
+   HEAD requests, browse previews and index reads do not count. It marks the
+   file watched to the end (`WatchMarks`) once the client has received 32 MiB
+   of the file's last tenth, or half of it for a small file; `countingWriter`
+   takes each write's file offset from the reply's `Content-Range`. File IDs
+   are stable hashes of the on-disk path — survive restarts so partial
+   playback can resume.
 4. **Library invalidation + auto-regen** — fsnotify create/remove/rename
    events debounced 2 s. On fire: `Library.Reload` rescans, `BumpUpdateID`
    increments `SystemUpdateID` and (a) NOTIFYs subscribers, (b) marks an
@@ -158,7 +167,8 @@ and verify the directory listing renders.
 - `--config` / `-c` overrides the auto-detected file location.
 
 No persistent state files. Identity (UUID, SystemUpdateID) is regenerated
-on every process start.
+on every process start. Watched marks are extended attributes on the media
+files themselves, not state files.
 
 ---
 
@@ -185,12 +195,20 @@ on every process start.
 
 - **On-demand thumbnails.** If FFmpeg is on PATH, `/thumbnails/<id>` extracts
   a frame at five seconds (falling back to the start for short clips) as a
-  JPEG_TN image bounded to 160×160. If the file name holds an episode code
-  (`media.EpisodeCode`: `S01E02`, `s1e2`, `1x02`), a badge with the normalised
-  code is drawn in the top-left corner in Go with a built-in bitmap font, so
-  it needs neither FFmpeg's drawtext filter nor server fonts. The ETag carries
-  `thumbnailVersion`; bump it when the image content changes so browsers drop
-  stale copies. The web UI loads images lazily and DIDL advertises
+  JPEG_TN image bounded to 160×160, padding frames wider than 16:9 to 16:9.
+  The cache holds plain frames; `badgeThumbnail` draws badges on every
+  request in Go with a built-in bitmap font, so it needs neither FFmpeg's
+  drawtext filter nor server fonts: the episode code (`media.EpisodeCode`:
+  `S01E02`, `s1e2`, `1x02`) as `S01`/`E02`, and for a watched file a darker
+  frame and a green tick. LG crops thumbnails to their centre square and
+  draws a play icon on its top-right quarter and the title on its bottom
+  fifth, so badges stay inside the square and out of those zones; the 16:9
+  padding keeps the square at least 90 pixels. A watched file's thumbnail
+  URL ends in `/watched` so TVs that cache by URL refetch it; both URLs
+  serve the current state, and no Last-Modified is sent because a mark does
+  not change the file's mtime. The ETag carries `thumbnailVersion` and the
+  watched state; bump the version when the image content changes so
+  browsers drop stale copies. The web UI loads images lazily and DIDL advertises
   `upnp:albumArtURI`. One FFmpeg process runs at a time with a 20 s timeout
   including queueing. A 256-entry in-memory LRU is keyed by path, size,
   and modification time; failures are cached for one minute. No persistent
@@ -203,6 +221,16 @@ on every process start.
   on library changes anyway — persistent identity would be dead weight.
   TVs simply see "the StreamBox is a new device" each time, do fresh
   discovery + subscription, and end up with current state.
+- **Watched marks as extended attributes.** Marking a file watched to the
+  end sets `user.streambox.watched` (an RFC 3339 time) on the file, so marks
+  survive restarts, follow renames and vanish with the file, without a state
+  file. A file that refuses it (FAT, some shares, another owner) is marked
+  in memory until restart, with a WARN. Setting the attribute changes ctime,
+  not mtime, so cached thumbnail frames stay valid, and fsnotify reports it
+  as Chmod, which the library watcher ignores. The browser player reports
+  finishing to `/ui/playback/finished` because HLS segments do not show the
+  file position. Marking does not bump `SystemUpdateID`: a regen during the
+  credits could interrupt playback.
 - **Auto-regen on library change.** A bump (fsnotify-driven) marks
   `regenPending=true`; a background ticker fires `OnAutoRegen` after a 30 s
   cooldown. `OnAutoRegen` calls `ssdp.UpdateIdentity`, which multicasts

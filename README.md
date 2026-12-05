@@ -85,9 +85,13 @@ in the web UI and advertises them to DLNA clients that display album art.
 
 Thumbnails are generated when requested, using a frame five seconds into the
 video (or the first frame for short clips). TV episodes get their season and
-episode, such as `S03E07`, in the top-left corner so you can tell episodes
+episode on two lines, such as `S03` over `E07`, so you can tell episodes
 apart at a glance. Streambox reads the code from the file name and recognises
-`S03E07`, `s3e7`, `S03 E07` and `3x07`. Generation runs one video at a time
+`S03E07`, `s3e7`, `S03 E07` and `3x07`. TV menus such as LG's show
+thumbnails in square tiles cut from the middle of the image, so the badges
+sit inside that middle square, clear of the TV's play icon and title.
+Frames wider than 16:9, such as 2.39:1 films, get black bars to make them
+16:9, so the square is large enough for the badges. Generation runs one video at a time
 with a 20-second timeout. Up to 256 thumbnails are cached in memory; replacing
 or modifying a video invalidates its cached frame. No images are written into
 your media directory, and thumbnail requests do not record watch history.
@@ -96,6 +100,36 @@ Without FFmpeg, browsing and playback continue with text listings. A video that
 cannot be decoded shows an empty thumbnail in the web UI; failed generation is
 retried after one minute. Whether a TV displays the supplied thumbnail depends
 on its DLNA client.
+
+### Watched videos
+
+A video you have watched to the end gets a green tick on its thumbnail and a
+darker frame, on the TV and in the web UI, where its entry also says
+**✓ Watched**. A video counts as watched to the end once one device has
+streamed about a minute of its last tenth: 32 MiB of it over DLNA, or 60
+seconds in the browser player. Stopping during the closing credits still
+counts; an episode you stopped halfway does not, and short reads of a file's
+index by a TV do not either.
+
+Streambox stores the mark on the video file itself, as the extended
+attribute `user.streambox.watched`, so it survives restarts, stays with the
+file when you rename it and disappears when you delete it. No state file is
+written. To remove a mark:
+
+```bash
+setfattr -x user.streambox.watched "Show.S03E07.mkv"
+getfattr -d "Show.S03E07.mkv"        # list the marks on a file
+```
+
+Ext4, Btrfs and XFS support these attributes. On FAT, exFAT or a network
+share that refuses them, and for files streambox cannot write to, the mark
+lasts until streambox restarts, and a warning says so. Without FFmpeg there
+are no thumbnails, so only the web UI shows the mark.
+
+A watched video's thumbnail has a different URL, so a TV fetches the new
+image when it next loads the folder. An LG TV that shows a cached listing
+may show the tick only after the next library change, a restart or
+**Regenerate UUID** (see below).
 
 ### LG TV: stale folder content
 
@@ -151,13 +185,16 @@ level=INFO msg=access remote=192.168.1.20 client=samsung method=GET uri=/files/1
 | `user_agent` | The device's User-Agent header |
 
 The line is written when the reply finishes, so a long stream appears at its
-end. Four events are logged as their own lines, with the device that caused
+end. Five events are logged as their own lines, with the device that caused
 them:
 
 - `watched`: a device played enough of a file to add it to the watch history
   (32 MiB, or half of a smaller file), or started it in the browser player.
   It is logged once per device and file within 10 minutes, so seeking does
   not repeat it.
+- `watched to the end`: a device played the end of a file, which marked it
+  as watched (see [Watched videos](#watched-videos)). It is logged once per
+  file.
 - `file downloaded`: a device started downloading a file from the web UI.
 - `file deleted`: a file was deleted from the web UI.
 - `service restart requested`: someone pressed **Restart Service**.
@@ -193,6 +230,7 @@ button controls:
 ```bash
 journalctl --user -u streambox -g 'msg=access' --since today  # every request today
 journalctl --user -u streambox -g 'msg=watched'               # who watched what
+journalctl --user -u streambox -g 'msg="watched to the end"'  # who finished what
 journalctl --user -u streambox -g 'remote=192.168.1.20 '      # one device
 journalctl --user -u streambox -g 'file (deleted|downloaded)|restart requested'
 journalctl --user -u streambox -p warning                     # problems only

@@ -43,6 +43,7 @@ type activityKind string
 
 const (
 	activityWatched    activityKind = "watched"
+	activityFinished   activityKind = "finished"
 	activityDownloaded activityKind = "downloaded"
 	activityDeleted    activityKind = "deleted"
 	activityRestart    activityKind = "restart"
@@ -52,6 +53,7 @@ const (
 // "Access log" section documents them for journalctl searches.
 var activityMessages = map[activityKind]string{
 	activityWatched:    "watched",
+	activityFinished:   "watched to the end",
 	activityDownloaded: "file downloaded",
 	activityDeleted:    "file deleted",
 	activityRestart:    "service restart requested",
@@ -60,6 +62,7 @@ var activityMessages = map[activityKind]string{
 // activityActions are the labels the Activity page shows for each kind.
 var activityActions = map[activityKind]string{
 	activityWatched:    "Watched",
+	activityFinished:   "Finished",
 	activityDownloaded: "Downloaded",
 	activityDeleted:    "Deleted",
 	activityRestart:    "Restarted",
@@ -719,7 +722,7 @@ func readARP(ctx context.Context, path string) map[string]string {
 // 1 deleted".
 func summarize(counts map[activityKind]int) string {
 	var parts []string
-	for _, kind := range []activityKind{activityWatched, activityDownloaded, activityDeleted, activityRestart} {
+	for _, kind := range []activityKind{activityWatched, activityFinished, activityDownloaded, activityDeleted, activityRestart} {
 		if n := counts[kind]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", n, strings.ToLower(activityActions[kind])))
 		}
@@ -898,7 +901,7 @@ var activityTemplate = template.Must(template.New("activity").Parse(`<!DOCTYPE h
   a.device:hover{color:#fff;text-decoration:underline}
   .when{color:#888;font-size:.85em;white-space:nowrap;font-variant-numeric:tabular-nums;min-width:5.6em}
   .kind{font-size:.75em;padding:.15em .5em;border-radius:4px;border:1px solid;white-space:nowrap;min-width:6.5em;text-align:center}
-  .kind-watched,.kind-direct{color:#8cc8ff;border-color:#31506b;background:#17222c}
+  .kind-watched,.kind-finished,.kind-direct{color:#8cc8ff;border-color:#31506b;background:#17222c}
   .kind-downloaded{color:#8fd19e;border-color:#2f5a3a;background:#15241a}
   .kind-deleted{color:#f08080;border-color:#6b2a2a;background:#2a1515}
   .kind-restart,.kind-encode{color:#e0a83a;border-color:#6b4f00;background:#1c1400}

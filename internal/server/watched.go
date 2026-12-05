@@ -1,9 +1,12 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"sync"
 	"time"
+
+	"streambox/internal/media"
 )
 
 const (
@@ -16,6 +19,12 @@ const (
 	// watchWindow is how long a client's byte count for a file survives
 	// between requests, so playback split across range requests adds up.
 	watchWindow = 10 * time.Minute
+
+	// finishTailDivisor sets the end of a file that counts as finishing it:
+	// the last tenth. A client finishes a file once it has received
+	// finishedAfter bytes from that part, so the closing credits can be
+	// skipped, while TVs reading an index at the end of a file do not count.
+	finishTailDivisor = 10
 )
 
 // watchTracker counts the bytes each client receives of each file and
@@ -29,22 +38,33 @@ type watchKey struct{ client, itemID string }
 
 type watchCount struct {
 	bytes    int64
+	tail     int64 // bytes received from the end of the file
 	last     time.Time
 	recorded bool
+	finished bool
 }
 
-// add credits n bytes of a file of the given size to a client and reports
-// whether the file has just become watched by that client.
-func (t *watchTracker) add(client, itemID string, size, n int64, now time.Time) bool {
+// add credits n bytes of a file of the given size, sent from byte offset
+// offset, to a client. It reports whether the client has just played enough
+// of the file to record it in the watch history (started), and whether it
+// has just played the end of the file (finished). An offset of -1 means the
+// position is unknown: the bytes count towards started only.
+func (t *watchTracker) add(client, itemID string, size, offset, n int64, now time.Time) (started, finished bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	count := t.count(client, itemID, now)
 	count.bytes += n
-	if count.recorded || count.bytes < watchedAfter(size) {
-		return false
+	if !count.recorded && count.bytes >= watchedAfter(size) {
+		count.recorded, started = true, true
 	}
-	count.recorded = true
-	return true
+	if offset >= 0 {
+		tailStart := size - size/finishTailDivisor
+		count.tail += max(0, min(offset+n, size)-max(offset, tailStart))
+	}
+	if !count.finished && count.tail >= finishedAfter(size) {
+		count.finished, finished = true, true
+	}
+	return started, finished
 }
 
 // first marks a file as watched by a client that started it in the browser
@@ -88,23 +108,72 @@ func (t *watchTracker) purge(now time.Time) {
 	}
 }
 
+// markWatched tags a file as watched to the end, so listings show it with a
+// watched badge, and records the first mark in the audit log.
+func (s *Server) markWatched(r *http.Request, item *media.Item) {
+	if s.cfg.Marks.Mark(item.Path) {
+		s.audit(r, activityFinished, item.Path)
+	}
+}
+
 // watchedAfter returns how many bytes of a file make it watched.
 func watchedAfter(size int64) int64 {
 	return max(1, min(watchThreshold, size/2))
 }
 
-// countingWriter reports the size of every reply body write to onWrite. It
-// has no ReadFrom method, so file data goes through Write instead of
-// sendfile; at video bitrates the extra copy costs little.
+// finishedAfter returns how many bytes from the end of a file make it
+// finished: watchThreshold, about a minute of video, or half of the end
+// for a small file.
+func finishedAfter(size int64) int64 {
+	return max(1, min(watchThreshold, size/finishTailDivisor/2))
+}
+
+// countingWriter reports every reply body write to onWrite, with the file
+// offset the written bytes start at, or -1 when it is unknown. It has no
+// ReadFrom method, so file data goes through Write instead of sendfile; at
+// video bitrates the extra copy costs little.
 type countingWriter struct {
 	http.ResponseWriter
-	onWrite func(n int)
+	onWrite func(offset int64, n int)
+	offset  int64
+	started bool
+}
+
+func (w *countingWriter) WriteHeader(code int) {
+	if !w.started {
+		w.started = true
+		w.offset = bodyOffset(code, w.Header())
+	}
+	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *countingWriter) Write(p []byte) (int, error) {
+	if !w.started {
+		w.WriteHeader(http.StatusOK)
+	}
 	n, err := w.ResponseWriter.Write(p)
-	w.onWrite(n)
+	w.onWrite(w.offset, n)
+	if w.offset >= 0 {
+		w.offset += int64(n)
+	}
 	return n, err
+}
+
+// bodyOffset returns the file offset at which a reply body starts: 0 for the
+// whole file and the start of the Content-Range for a single range. It
+// returns -1 for a multipart reply, whose body mixes ranges with part
+// headers, and for error replies.
+func bodyOffset(code int, header http.Header) int64 {
+	switch code {
+	case http.StatusOK:
+		return 0
+	case http.StatusPartialContent:
+		var start int64
+		if _, err := fmt.Sscanf(header.Get("Content-Range"), "bytes %d-", &start); err == nil {
+			return start
+		}
+	}
+	return -1
 }
 
 // Unwrap lets http.ResponseController reach the underlying writer.

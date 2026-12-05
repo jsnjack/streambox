@@ -179,6 +179,21 @@ func (s *Server) servePlaybackStop(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// servePlaybackFinished marks a video watched to the end when the browser
+// player reports that it has played the end of it. Converted playback goes
+// through HLS segments, whose bytes do not show the position in the file.
+func (s *Server) servePlaybackFinished(w http.ResponseWriter, r *http.Request) {
+	if !playbackMethod(w, r, http.MethodPost) {
+		return
+	}
+	item, ok := s.playbackItem(w, r, r.URL.Query().Get("id"))
+	if !ok {
+		return
+	}
+	s.markWatched(r, item)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) servePlaybackFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")

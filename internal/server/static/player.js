@@ -9,6 +9,11 @@
   let generation = 0, request = null, recovery = 0, awakeTimer, hlsScript;
   let releasing = Promise.resolve();
   let preroll = 0;
+  // Report the video as watched to the end once it has played for 60
+  // seconds, or half the last tenth of a short video, within its last tenth.
+  // Seeks do not count. The server then shows a watched badge on it.
+  const finishSeconds = 60;
+  let tailPlayed = 0, lastTick = null, finished = false;
 
   function readStorage(key) {
     try { return localStorage.getItem(key); } catch (error) { console.debug('Read player preference', error); return null; }
@@ -41,6 +46,18 @@
     player.classList.toggle('playing', playing && !loading);
     $('mute').textContent = video.muted || video.volume === 0 ? '×♪' : '♪';
     $('mute').setAttribute('aria-label', video.muted ? 'Unmute' : 'Mute');
+  }
+  function trackFinish() {
+    if (finished || !info || !info.duration || !playing || loading) { lastTick = null; return; }
+    const at = currentPosition(), tail = info.duration / 10;
+    const step = lastTick === null ? 0 : at - lastTick;
+    lastTick = at;
+    if (at < info.duration - tail || step <= 0 || step > 2) return;
+    tailPlayed += step;
+    if (tailPlayed < Math.min(finishSeconds, tail / 2)) return;
+    finished = true;
+    fetch(`/ui/playback/finished?id=${encodeURIComponent(id)}`, { method: 'POST' })
+      .catch(error => console.debug('Report finished video', error));
   }
   function showStatus(message, busy = false, error = false) {
     $('overlay').hidden = false;
@@ -243,7 +260,7 @@
   video.addEventListener('waiting', () => {
     if (playing && !loading) showStatus('Buffering…', true);
   });
-  video.addEventListener('timeupdate', render);
+  video.addEventListener('timeupdate', () => { render(); trackFinish(); });
   video.addEventListener('ended', () => {
     savePosition();
     position = 0;
