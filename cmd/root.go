@@ -197,6 +197,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 		// Nil keeps the default: this machine's own networks.
 		AdminNetworks: adminNetworks,
 		TVInterfaces:  func() []*net.Interface { return ssdp.Interfaces(iface) },
+		RelaySecret:   []byte(cfg.RelaySecret),
 		// /tmp is RAM on Fedora; minutes of buffered video belong on disk.
 		PlaybackDir: playbackDir(),
 		OnFileDelete: func() {

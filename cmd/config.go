@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"os"
@@ -52,7 +54,12 @@ func runConfigInit(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("creating config directory: %w", err)
 	}
 
-	if err := os.WriteFile(path, []byte(config.DefaultConfig), 0o644); err != nil {
+	var secret [24]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return fmt.Errorf("making the relay secret: %w", err)
+	}
+	// The file holds the relay secret, so only its owner may read it.
+	if err := os.WriteFile(path, []byte(fmt.Sprintf(config.DefaultConfig, hex.EncodeToString(secret[:]))), 0o600); err != nil {
 		return fmt.Errorf("writing config file: %w", err)
 	}
 

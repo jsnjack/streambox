@@ -70,6 +70,9 @@ type Config struct {
 	// rescan, restart and see the Activity page. Nil means this machine's
 	// own networks (see adminNetworks).
 	AdminNetworks []netip.Prefix
+	// RelaySecret signs relay tokens (see relay.go). Empty turns relays off:
+	// they cannot pair, and forwarded requests count as the relay itself.
+	RelaySecret []byte
 	// TVInterfaces returns the interfaces to look for TVs on; nil uses
 	// every physical interface.
 	TVInterfaces func() []*net.Interface
@@ -95,6 +98,7 @@ type Server struct {
 	activity   activityLog
 	access     accessControl
 	tv         *renderer.API
+	relays     relayRegistry
 
 	// Auto-regen state. A library change marks regenPending=true; the next
 	// gate evaluation (BumpUpdateID or the background ticker) fires
@@ -183,13 +187,29 @@ func New(cfg Config) *Server {
 	s.mux.HandleFunc("/ui/activity", s.serveActivity)
 	s.mux.Handle("/ui/tv", s.tv)
 	s.mux.Handle("/ui/tv/", s.tv)
+	s.mux.HandleFunc("/ui/away", s.serveAway)
+	s.mux.HandleFunc("/ui/away/disconnect", s.serveDisconnect)
+	s.mux.HandleFunc("/ui/library.json", s.serveLibraryJSON)
+	s.mux.HandleFunc("/relay/pair", s.servePair)
+	s.mux.HandleFunc("/relay/state", s.serveRelayState)
+	s.mux.HandleFunc("/relay/hello", s.serveRelayHello)
+	s.mux.HandleFunc("/relay/played", s.servePlayed)
+	s.mux.HandleFunc("/relay/speedtest", s.serveSpeedTest)
+	s.mux.HandleFunc("/relay/media", s.serveRelayMedia)
+	s.mux.HandleFunc("/relay/play-next", s.servePlayNext)
 	go s.regenCheckLoop()
 	return s
 }
 
 // ListenAndServe starts the HTTP server.
 func (s *Server) ListenAndServe() error {
-	return http.ListenAndServe(fmt.Sprintf(":%d", s.cfg.Port), s.logRequests(s.mux))
+	return http.ListenAndServe(fmt.Sprintf(":%d", s.cfg.Port), s.Handler())
+}
+
+// Handler returns the server's HTTP handler with its middleware: requests
+// from paired relays take the TV's address, then every request is logged.
+func (s *Server) Handler() http.Handler {
+	return s.relayClients(s.logRequests(s.mux))
 }
 
 // ----- UPnP device + service descriptors -----
@@ -199,6 +219,9 @@ func (s *Server) deviceDesc(w http.ResponseWriter, r *http.Request) {
 	s.identityMu.RLock()
 	name, uuid := s.cfg.Name, s.cfg.UUID
 	s.identityMu.RUnlock()
+	if relay, ok := s.relayID(r); ok {
+		name, uuid = s.relayIdentity(r, relay)
+	}
 	_, err := fmt.Fprintf(w, deviceDescXML, escXML(name), uuid)
 	logFprintErr(r.Context(), "write device.xml", err)
 }
@@ -404,9 +427,18 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 	var objs []media.Object
 	var parentCtx string
 	total := 0
+	view := didlView{base: s.requestBase(r)}
+	relay, relayed := s.relayID(r)
+	if relayed {
+		view.playNext = s.playNextItems(relay)
+	}
+	playNext := &media.Container{ID: playNextID, ParentID: rootObjectID, Title: "▶ Play next"}
 
 	if req.BrowseFlag == browseMetadata {
 		obj, ok := s.cfg.Library.Get(req.ObjectID)
+		if relayed && req.ObjectID == playNextID {
+			obj, ok = playNext, true
+		}
 		if !ok {
 			soapFault(w, 701, "No Such Object")
 			return
@@ -416,6 +448,13 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 		total = 1
 	} else { // BrowseDirectChildren
 		all := s.cfg.Library.Children(req.ObjectID)
+		switch {
+		case relayed && req.ObjectID == playNextID:
+			all = view.playNext
+		case relayed && req.ObjectID == rootObjectID && len(view.playNext) > 0:
+			// A relay's ▶ Play next folder comes first at the root.
+			all = append([]media.Object{playNext}, all...)
+		}
 		if all == nil {
 			soapFault(w, 701, "No Such Object")
 			return
@@ -433,7 +472,7 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 		parentCtx = req.ObjectID
 	}
 
-	didl := s.buildDIDL(s.requestBase(r), objs, parentCtx)
+	didl := s.buildDIDL(view, objs, parentCtx)
 	body := fmt.Sprintf(
 		"<Result>%s</Result><NumberReturned>%d</NumberReturned><TotalMatches>%d</TotalMatches><UpdateID>%d</UpdateID>",
 		escXML(didl), len(objs), total, s.updateID.Load(),
@@ -447,13 +486,17 @@ func (s *Server) browse(w http.ResponseWriter, r *http.Request) {
 // browsed; it is used as the parentID attribute so that TV back-navigation
 // works correctly even for virtual containers like "Recent" whose items
 // live elsewhere in the tree.
-func (s *Server) buildDIDL(base string, objs []media.Object, parentCtx string) string {
+func (s *Server) buildDIDL(view didlView, objs []media.Object, parentCtx string) string {
+	base := view.base
 	var sb strings.Builder
 	sb.WriteString(`<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:dlna="urn:schemas-dlna-org:metadata-1-0/">`)
 	for _, obj := range objs {
 		switch o := obj.(type) {
 		case *media.Container:
 			n := len(s.cfg.Library.Children(o.ID))
+			if o.ID == playNextID {
+				n = len(view.playNext)
+			}
 			fmt.Fprintf(&sb,
 				`<container id=%q parentID=%q restricted="1" childCount="%d" containerUpdateID="%d">`+
 					`<dc:title>%s</dc:title>`+
@@ -481,6 +524,13 @@ func (s *Server) buildDIDL(base string, objs []media.Object, parentCtx string) s
 	}
 	sb.WriteString(`</DIDL-Lite>`)
 	return sb.String()
+}
+
+// didlView is what a DIDL-Lite reply depends on besides the objects: the
+// base URL for links, and a relay's ▶ Play next videos.
+type didlView struct {
+	base     string
+	playNext []media.Object
 }
 
 // ----- ConnectionManager:1 SOAP control -----
@@ -546,7 +596,9 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request) {
 	if download && r.Method == http.MethodGet {
 		s.audit(r, activityDownloaded, item.Path)
 	}
-	if (s.cfg.History != nil || s.cfg.Marks != nil) && !download {
+	// A relay's read-ahead is not watching; the relay reports what its TV
+	// played with /relay/played.
+	if (s.cfg.History != nil || s.cfg.Marks != nil) && !download && !s.prefetch(r) {
 		client, size := remoteIP(r), info.Size()
 		w = &countingWriter{ResponseWriter: w, onWrite: func(offset int64, n int) {
 			started, finished := s.watching.add(client, item.ID, size, offset, int64(n), time.Now())
@@ -941,6 +993,7 @@ document.addEventListener('keydown',function(e){
 const uiAdminTopbar = `<div class="topbar">
 <input id="q" type="search" placeholder="Filter&#x2026; (press / to focus)" autocomplete="off" oninput="filter(this.value)">
 <a class="btn btn-advanced" href="/ui/activity">Activity</a>
+<a class="btn btn-advanced" href="/ui/away">Away</a>
 <button class="btn btn-advanced" id="adv-btn" onclick="toggleAdvanced()" type="button">&#x2699; Advanced &#x25be;</button>
 </div>
 <div class="advanced-panel" id="adv-panel">

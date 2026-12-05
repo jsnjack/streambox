@@ -173,7 +173,7 @@ func TestThumbnailListings(t *testing.T) {
 					} `xml:"urn:schemas-upnp-org:metadata-1-0/upnp/ albumArtURI"`
 				} `xml:"item"`
 			}
-			if err := xml.Unmarshal([]byte(s.buildDIDL("http://192.0.2.1:8080", []media.Object{item}, "2")), &didl); err != nil {
+			if err := xml.Unmarshal([]byte(s.buildDIDL(didlView{base: "http://192.0.2.1:8080"}, []media.Object{item}, "2")), &didl); err != nil {
 				t.Fatal(err)
 			}
 			if len(didl.Items) != 1 || didl.Items[0].Parent != "2" {

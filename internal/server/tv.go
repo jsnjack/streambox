@@ -23,7 +23,7 @@ func (l tvLibrary) Media(_ context.Context, id, base string) (renderer.Media, er
 		URL:      base + "/files/" + item.ID,
 		Title:    item.Title,
 		MIMEType: item.MIMEType,
-		Metadata: l.s.buildDIDL(base, []media.Object{item}, item.ParentID),
+		Metadata: l.s.buildDIDL(didlView{base: base}, []media.Object{item}, item.ParentID),
 	}, nil
 }
 

@@ -41,6 +41,11 @@ debug = false
 # Default: this machine's own networks (the home LAN, and a VPN that ends on
 # this machine) and loopback.
 # admin_networks = ["192.168.178.0/24", "10.8.0.0/24"]
+
+# Secret that signs the tokens of paired relays (the Android app or
+# "streambox relay" at another place; see the Away page). Keep it private.
+# Changing it revokes every paired relay. Remove it to turn relays off.
+relay_secret = "%s"
 `
 
 // Config holds all streambox settings.
@@ -57,6 +62,7 @@ type Config struct {
 	// its contents stop changing (5-second stability window).
 	Flatten       bool     `toml:"flatten"`
 	AdminNetworks []string `toml:"admin_networks"`
+	RelaySecret   string   `toml:"relay_secret"`
 }
 
 // Defaults returns a Config populated with sensible defaults.
