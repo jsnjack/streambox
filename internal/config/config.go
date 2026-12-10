@@ -1,6 +1,17 @@
 package config
 
-import "github.com/BurntSushi/toml"
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
 
 // DefaultConfig is the template written by `streambox config init`.
 const DefaultConfig = `# streambox configuration
@@ -42,9 +53,13 @@ debug = false
 # this machine) and loopback.
 # admin_networks = ["192.168.178.0/24", "10.8.0.0/24"]
 
-# Secret that signs the tokens of paired relays (the Android app or
+` + relaySecretBlock
+
+// relaySecretBlock is the relay_secret setting with its comment, in
+// DefaultConfig and as AddRelaySecret adds it.
+const relaySecretBlock = `# Secret that signs the tokens of paired relays (the Android app or
 # "streambox relay" at another place; see the Away page). Keep it private.
-# Changing it revokes every paired relay. Remove it to turn relays off.
+# Changing it revokes every paired relay. Set it to "" to turn relays off.
 relay_secret = "%s"
 `
 
@@ -83,4 +98,74 @@ func Load(path string) (Config, error) {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+var (
+	relaySecretKey = regexp.MustCompile(`(?m)^[ \t]*relay_secret[ \t]*=`)
+	tableHeader    = regexp.MustCompile(`(?m)^[ \t]*\[\[?[^\]\n]+\]\]?[ \t]*(#.*)?$`)
+)
+
+// NewRelaySecret returns a random relay secret: 24 bytes as hex.
+func NewRelaySecret() (string, error) {
+	var raw [24]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("make a relay secret: %w", err)
+	}
+	return hex.EncodeToString(raw[:]), nil
+}
+
+// AddRelaySecret gives the config file at path a relay_secret, so that
+// relays work without editing it by hand. A missing file becomes
+// DefaultConfig, as "config init" writes it. An existing file gets the
+// setting before its first table, which would otherwise own it, or at its
+// end, and becomes readable by its owner only, since it now holds a
+// secret. A file that sets relay_secret, even to "", is left alone, and so
+// is a symbolic link, which may lead into a dotfiles repository. It
+// returns the secret it wrote, or "" when it wrote none.
+func AddRelaySecret(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return "", err
+	}
+	if relaySecretKey.Match(data) {
+		return "", nil
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%s is a link, so streambox does not write a secret into it: add relay_secret yourself (the Away page shows the line)", path)
+	}
+	secret, err := NewRelaySecret()
+	if err != nil {
+		return "", err
+	}
+	var text string
+	switch block := fmt.Sprintf(relaySecretBlock, secret); {
+	case missing:
+		text = fmt.Sprintf(DefaultConfig, secret)
+	default:
+		text = string(data)
+		if at := tableHeader.FindStringIndex(text); at != nil {
+			text = text[:at[0]] + block + "\n" + text[at[0]:]
+		} else {
+			if text != "" && !strings.HasSuffix(text, "\n") {
+				text += "\n"
+			}
+			if text != "" {
+				text += "\n"
+			}
+			text += block
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(text), 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return secret, nil
 }

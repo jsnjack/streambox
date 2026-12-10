@@ -76,6 +76,31 @@ func setupLogger(debugEnabled bool) func() {
 	return initLogger(path, debugEnabled)
 }
 
+// addRelaySecret turns relays on for a config without relay_secret by
+// adding one to its file, at the default location when there is none, so
+// that pairing needs no editing. It returns the secret, or "" when it wrote
+// none: the file sets relay_secret = "" to keep relays off, or cannot be
+// written, and the Away page then shows the line to add.
+func addRelaySecret(path string) string {
+	if path == "" {
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			slog.Warn("relays stay off: no config directory for relay_secret", "err", err)
+			return ""
+		}
+		path = filepath.Join(dir, "streambox", "config.toml")
+	}
+	secret, err := config.AddRelaySecret(path)
+	if err != nil {
+		slog.Warn("relays stay off: could not add relay_secret to the config", "file", path, "err", err)
+		return ""
+	}
+	if secret != "" {
+		slog.Info("relays on: added relay_secret to the config", "file", path)
+	}
+	return secret
+}
+
 func runServe(cmd *cobra.Command, args []string) error {
 	cfg := config.Defaults()
 
@@ -124,6 +149,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 
 	cleanup := setupLogger(flagDebug || cfg.Debug)
 	defer cleanup()
+	if cfg.RelaySecret == "" {
+		cfg.RelaySecret = addRelaySecret(cfgFile)
+	}
 
 	lib, err := media.NewLibrary(cfg.MediaDir, cfg.RecentDays, cfg.RecentBuckets)
 	if err != nil {

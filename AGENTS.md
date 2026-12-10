@@ -34,7 +34,8 @@ cmd/
 internal/
   config/
     config.go                 TOML schema, defaults, loader. DefaultConfig is
-                              the template written by `config init`.
+                              the template written by `config init`;
+                              AddRelaySecret, run at start.
   loglevel/
     loglevel.go               Exports the custom slog `LevelTrace` constant so
                               any subsystem can log at trace level without
@@ -429,6 +430,12 @@ files themselves, not state files.
   (`Network.bindSocket`), since a VPN may take all traffic. While the
   server is away, Play on TV uses the DIDL description the cache kept.
   The server's pairing page links `streambox://pair?server=…&code=…`.
+- **relay_secret added at start.** When the config has no
+  `relay_secret`, `config.AddRelaySecret` adds one at start (before any
+  TOML table, the file made 0600; a missing file becomes DefaultConfig),
+  so relays need no editing. It never writes through a symbolic link,
+  which may lead into a dotfiles repository; the Away page then shows the
+  line. `relay_secret = ""` keeps relays off.
 
 ---
 

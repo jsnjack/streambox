@@ -125,11 +125,13 @@ TVs there need no VPN and no app: their media app lists
 on that Wi-Fi, forwards the TVs' requests through the VPN, and answers the
 TVs' event subscriptions itself, because the server cannot reach them.
 
-1. On a device at home, open **Away** in the web UI (admin only). The first
-   time, it shows a `relay_secret` line to add to the config; restart
-   streambox and open it again.
-2. Pair the laptop while it can reach the server (at home or over the VPN)
-   with the command the page shows:
+1. Nothing to set up on the server: when its config has no `relay_secret`,
+   streambox adds one when it starts (`relay_secret = ""` keeps relays
+   off). It does not write into a config file that is a symbolic link; the
+   Away page then shows the line to add.
+2. On a device at home, open **Away** in the web UI (admin only) and pair
+   the laptop while it can reach the server (at home or over the VPN) with
+   the command the page shows:
 
    ```bash
    streambox relay pair 'http://10.8.0.1:8080/relay/pair?code=ABCD-EFGH'
@@ -403,7 +405,8 @@ debug = false
 # admin_networks = ["192.168.178.0/24", "10.8.0.0/24"]
 
 # Signs the tokens of paired relays (see "Watch elsewhere"). Changing it
-# revokes every relay. `config init` writes a random one.
+# revokes every relay. `config init` writes a random one, and streambox
+# adds one when it starts without; set it to "" to turn relays off.
 relay_secret = "…"
 ```
 

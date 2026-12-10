@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"html/template"
 	"log/slog"
@@ -12,6 +10,7 @@ import (
 
 	"rsc.io/qr"
 
+	"streambox/internal/config"
 	"streambox/internal/media"
 )
 
@@ -40,10 +39,7 @@ func (s *Server) serveAway(w http.ResponseWriter, r *http.Request) {
 		data.QR = qrSVG(data.Link)
 		data.Relays = s.relaysSeen()
 	} else {
-		var raw [24]byte
-		if _, err := rand.Read(raw[:]); err == nil {
-			data.NewSecret = hex.EncodeToString(raw[:])
-		}
+		data.NewSecret, _ = config.NewRelaySecret()
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -125,7 +121,8 @@ ol li{margin:.3em 0}.back{color:#999;text-decoration:none;font-size:.9em}
 {{else}}<p class="muted">No relay has reported in the last 10 minutes.</p>{{end}}
 {{else}}
 <h2>Turn relays on</h2>
-<ol><li>Add this line to <code>~/.config/streambox/config.toml</code>:<br><code>relay_secret = "{{.NewSecret}}"</code></li>
+<p>Relays are off: the config sets <code>relay_secret = ""</code>, or streambox could not add a secret to it when it started (its log says why).</p>
+<ol><li>Put this line in <code>~/.config/streambox/config.toml</code>:<br><code>relay_secret = "{{.NewSecret}}"</code></li>
 <li>Restart streambox, then open this page again.</li></ol>
 <p class="muted">Relays prove they were paired with a token signed by this secret. Changing it later revokes every paired relay.</p>
 {{end}}
