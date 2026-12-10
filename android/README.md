@@ -163,13 +163,22 @@ STREAMBOX_E2E_FILE=/path/to/the/only/video.mkv \
   ./gradlew :app:testDebugUnitTest --tests '*InteropTest'
 ```
 
-The code comes from the server's Away page (`/ui/away`); the media folder
-must hold exactly that one video.
+The code comes from the server's Away page (`/ui/away`); a blank code
+(`STREAMBOX_E2E_CODE=" "`) pairs as at home, which works when the server
+counts this machine as an admin. The media folder must hold exactly that
+one video.
 
 ## Pairing
 
-On the server, open **Watch elsewhere** (`/ui/away`). Scan its QR code with
-the phone's camera and open the link: the pairing page's **Open in the
-StreamBox app** button hands the app `streambox://pair?server=…&code=…`. Or
-type the server's address and the code in the app. The device must reach the
-server while pairing: at home, or over the VPN.
+At home, the pairing screen sends an SSDP search on the Wi-Fi and lists the
+StreamBox servers that answer (relays, named "… (via …)", are left out).
+**Pair** under one of them pairs without a code: the server trusts a
+device on its admin networks that sends `X-StreamBox-Pair` and names it by
+IP address. Over a VPN that ends on the server, its address alone does the
+same.
+
+From any other network, open **Watch elsewhere** (`/ui/away`) on the
+server. Scan its QR code with the phone's camera and open the link: the
+pairing page's **Open in the StreamBox app** button hands the app
+`streambox://pair?server=…&code=…`. Or type the server's address and the
+code in the app.

@@ -103,12 +103,14 @@ ol li{margin:.3em 0}.back{color:#999;text-decoration:none;font-size:.9em}
 <p>A <strong>relay</strong> shows {{.ServerName}} to the TVs at another place, such as a friend's flat, through your VPN. It runs on an Android tablet or phone (the StreamBox app) or on a laptop (<code>streambox relay</code>). The TVs there only browse and play; they cannot delete anything.</p>
 {{if .Enabled}}
 <h2>Pair a device</h2>
+<p><strong>At home, no code is needed.</strong> On a phone or tablet on this Wi-Fi, open the StreamBox app and tap <strong>Pair</strong> under {{.ServerName}}. On a laptop, run <code>streambox relay pair</code>. Over a VPN that ends on this machine, enter this server's VPN address in the app instead, or pass it to <code>streambox relay pair --server</code>.</p>
+<p><a href="{{.Downloads}}">Download the Android app (APK) and the streambox binary</a></p>
+<h2>Pair from another network</h2>
 <div class="pair"><div class="qr">{{.QR}}</div><div>
 <p>On Android: scan the code with the camera, open the link and press <strong>Open in the StreamBox app</strong>, or enter this code in the app:</p>
 <p class="code">{{.Code}}</p>
 <p>On a laptop: <code>streambox relay pair '{{.Link}}'</code></p>
-<p class="muted">The code works until {{.Expires}}. Pair while the device can reach this server: at home, or over the VPN.</p>
-<p><a href="{{.Downloads}}">Download the Android app (APK) and the streambox binary</a></p>
+<p class="muted">The code works until {{.Expires}}. The device must reach this server, over the VPN for instance.</p>
 </div></div>
 <h2>Connected relays</h2>
 {{if .Relays}}<table><tr><th>Relay</th><th>Network</th><th>Link</th><th>TVs</th><th></th></tr>

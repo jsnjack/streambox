@@ -46,10 +46,17 @@
 
     <!-- Pairing -->
     <string name="pair_title">Pair with your StreamBox</string>
-    <string name="pair_intro">On the home server, open Watch elsewhere (/ui/away). Scan its code and press Open in the StreamBox app, or type the server\'s address and the code below. This device must reach the server: at home, or over the VPN.</string>
+    <string name="pair_intro">At home, pick your server below: no code is needed. From anywhere else, enter its address and the code from its Watch elsewhere page.</string>
+    <string name="pair_found_title">On this Wi-Fi</string>
+    <string name="pair_searching">Looking for StreamBox…</string>
+    <string name="pair_none_found">No StreamBox server answered on this Wi-Fi. At home, check that it runs; elsewhere, enter its address below.</string>
+    <string name="pair_search_again">Search again</string>
+    <string name="pair_with">Pair with %1$s · %2$s</string>
+    <string name="pair_manual_title">By address</string>
+    <string name="pair_manual_intro">Over a VPN that ends on the server, its address is enough. From any other network, also enter the code from the server\'s Watch elsewhere page, or scan its QR code and press Open in the StreamBox app.</string>
     <string name="pair_server">Server address</string>
     <string name="pair_server_hint">http://192.168.1.10:8080</string>
-    <string name="pair_code">Pairing code</string>
+    <string name="pair_code">Pairing code (not needed at home)</string>
     <string name="pair_name">Name on the TVs</string>
     <string name="pair_name_hint">TVs list StreamBox as “StreamBox (via %1$s)”.</string>
     <string name="pair_button">Pair</string>

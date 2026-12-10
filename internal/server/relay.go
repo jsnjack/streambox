@@ -34,6 +34,10 @@ import (
 
 const (
 	relayNameHeader = "X-StreamBox-Relay-Name"
+	// pairHeader marks a pairing request from the app or the relay rather
+	// than a web page, which cannot send it to another site without that
+	// site's consent: a device on an admin network pairs with it alone.
+	pairHeader = "X-StreamBox-Pair"
 	// prefetchHeader marks a relay's read-ahead downloads, which are not
 	// watching: the relay reports what the TV played with /relay/played.
 	prefetchHeader = "X-StreamBox-Prefetch"
@@ -203,7 +207,25 @@ func normalizeCode(code string) string {
 	return strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(code), " ", ""), "-", ""))
 }
 
+// pairsWithoutCode reports whether a device may pair without a code: it
+// is an admin's (on an admin network, not relayed), so it could change the
+// library anyway; it sends pairHeader, so it is not a page on another
+// site; and it names this server by IP address, which a page cannot reach
+// through a host name it controls (DNS rebinding).
+func (s *Server) pairsWithoutCode(r *http.Request) bool {
+	if r.Header.Get(pairHeader) == "" || !s.isAdmin(r) {
+		return false
+	}
+	host := r.Host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	_, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	return err == nil
+}
+
 // servePair pairs a relay: POST {"code","name"} answers {"id","token"}.
+// A device on the home network leaves the code out (pairsWithoutCode).
 // GET shows a page for someone who opened the QR code's link in a browser.
 func (s *Server) servePair(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
@@ -232,14 +254,23 @@ func (s *Server) servePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid pairing request", http.StatusBadRequest)
 		return
 	}
-	s.relays.mu.Lock()
-	want, expires := s.relays.code, s.relays.codeExpires
-	s.relays.mu.Unlock()
-	if want == "" || time.Now().After(expires) ||
-		subtle.ConstantTimeCompare([]byte(normalizeCode(request.Code)), []byte(normalizeCode(want))) != 1 {
-		time.Sleep(time.Second) // slow down guessing
-		http.Error(w, "This pairing code is wrong or expired. Open the Away page for a new one.", http.StatusForbidden)
-		return
+	how := "code"
+	if strings.TrimSpace(request.Code) == "" {
+		if !s.pairsWithoutCode(r) {
+			http.Error(w, "Pairing without a code works only from the home network, with the server's IP address. Enter the code from the server's Away page.", http.StatusForbidden)
+			return
+		}
+		how = "home network"
+	} else {
+		s.relays.mu.Lock()
+		want, expires := s.relays.code, s.relays.codeExpires
+		s.relays.mu.Unlock()
+		if want == "" || time.Now().After(expires) ||
+			subtle.ConstantTimeCompare([]byte(normalizeCode(request.Code)), []byte(normalizeCode(want))) != 1 {
+			time.Sleep(time.Second) // slow down guessing
+			http.Error(w, "This pairing code is wrong or expired. Open the Away page for a new one.", http.StatusForbidden)
+			return
+		}
 	}
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -247,7 +278,7 @@ func (s *Server) servePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := hex.EncodeToString(raw[:])
-	slog.Info("relay paired", "relay", id, "name", request.Name, "remote", remoteIP(r))
+	slog.Info("relay paired", "relay", id, "name", request.Name, "remote", remoteIP(r), "with", how)
 	writePlayerJSON(w, r, struct {
 		ID    string `json:"id"`
 		Token string `json:"token"`

@@ -166,58 +166,13 @@ func (f *Finder) Add(device Device) {
 // search sends M-SEARCH for MediaRenderers on every interface and reads
 // the descriptions of the devices that answer.
 func (f *Finder) search(ctx context.Context) ([]Device, error) {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
-	if err != nil {
-		return nil, fmt.Errorf("open search socket: %w", err)
-	}
-	defer func() { _ = conn.Close() }()
-	packets := ipv4.NewPacketConn(conn)
-	destination, err := net.ResolveUDPAddr("udp4", ssdpAddr)
-	if err != nil {
-		return nil, err
-	}
-	request := []byte("M-SEARCH * HTTP/1.1\r\nHOST: " + ssdpAddr + "\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: " +
-		mediaRendererType + "\r\nUSER-AGENT: Linux/1.0 UPnP/1.1 StreamBox/1.0\r\n\r\n")
 	var interfaces []*net.Interface
 	if f.Interfaces != nil {
 		interfaces = f.Interfaces()
 	}
-	send := func() {
-		if len(interfaces) == 0 {
-			_, _ = conn.WriteToUDP(request, destination)
-			return
-		}
-		for _, iface := range interfaces {
-			if err := packets.SetMulticastInterface(iface); err != nil {
-				continue
-			}
-			if _, err := conn.WriteToUDP(request, destination); err != nil {
-				slog.Debug("send TV search", "iface", iface.Name, "err", err)
-			}
-		}
-	}
-	// UDP may drop a packet; ask twice.
-	send()
-	time.AfterFunc(300*time.Millisecond, send)
-
-	locations := make(map[string]bool)
-	deadline := time.Now().Add(searchWait)
-	buffer := make([]byte, 4096)
-	for {
-		if err := conn.SetReadDeadline(deadline); err != nil {
-			return nil, err
-		}
-		n, _, err := conn.ReadFromUDP(buffer)
-		if err != nil {
-			var netErr net.Error
-			if errors.As(err, &netErr) && netErr.Timeout() {
-				break
-			}
-			return nil, fmt.Errorf("read TV search answers: %w", err)
-		}
-		if location := header(string(buffer[:n]), "LOCATION"); strings.HasPrefix(location, "http://") {
-			locations[location] = true
-		}
+	locations, err := Search(interfaces, mediaRendererType)
+	if err != nil {
+		return nil, err
 	}
 	client := f.Client
 	if client == nil {
@@ -226,7 +181,7 @@ func (f *Finder) search(ctx context.Context) ([]Device, error) {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	var devices []Device
-	for location := range locations {
+	for _, location := range locations {
 		wg.Add(1)
 		go func(location string) {
 			defer wg.Done()
@@ -242,6 +197,65 @@ func (f *Finder) search(ctx context.Context) ([]Device, error) {
 	}
 	wg.Wait()
 	return devices, nil
+}
+
+// Search sends an SSDP M-SEARCH for target, such as
+// urn:schemas-upnp-org:device:MediaServer:1, on each interface (or the
+// default one when there are none), and returns the description URLs
+// (LOCATION) of the devices that answer within searchWait.
+func Search(interfaces []*net.Interface, target string) ([]string, error) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
+	if err != nil {
+		return nil, fmt.Errorf("open search socket: %w", err)
+	}
+	defer func() { _ = conn.Close() }()
+	packets := ipv4.NewPacketConn(conn)
+	destination, err := net.ResolveUDPAddr("udp4", ssdpAddr)
+	if err != nil {
+		return nil, err
+	}
+	request := []byte("M-SEARCH * HTTP/1.1\r\nHOST: " + ssdpAddr + "\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: " +
+		target + "\r\nUSER-AGENT: Linux/1.0 UPnP/1.1 StreamBox/1.0\r\n\r\n")
+	send := func() {
+		if len(interfaces) == 0 {
+			_, _ = conn.WriteToUDP(request, destination)
+			return
+		}
+		for _, iface := range interfaces {
+			if err := packets.SetMulticastInterface(iface); err != nil {
+				continue
+			}
+			if _, err := conn.WriteToUDP(request, destination); err != nil {
+				slog.Debug("send SSDP search", "iface", iface.Name, "err", err)
+			}
+		}
+	}
+	// UDP may drop a packet; ask twice.
+	send()
+	time.AfterFunc(300*time.Millisecond, send)
+
+	seen := make(map[string]bool)
+	var locations []string
+	deadline := time.Now().Add(searchWait)
+	buffer := make([]byte, 4096)
+	for {
+		if err := conn.SetReadDeadline(deadline); err != nil {
+			return nil, err
+		}
+		n, _, err := conn.ReadFromUDP(buffer)
+		if err != nil {
+			var netErr net.Error
+			if errors.As(err, &netErr) && netErr.Timeout() {
+				break
+			}
+			return nil, fmt.Errorf("read SSDP search answers: %w", err)
+		}
+		if location := header(string(buffer[:n]), "LOCATION"); strings.HasPrefix(location, "http://") && !seen[location] {
+			seen[location] = true
+			locations = append(locations, location)
+		}
+	}
+	return locations, nil
 }
 
 // header returns an HTTP-style header from an SSDP message.

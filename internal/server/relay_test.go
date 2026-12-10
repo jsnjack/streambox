@@ -83,6 +83,40 @@ func TestPairing(t *testing.T) {
 	}
 }
 
+// A device on an admin network pairs without a code, but only as the app
+// or the relay: with the pairing header and the server's IP address.
+func TestPairWithoutCode(t *testing.T) {
+	s := newTestServer(t, Config{RelaySecret: []byte("test secret")})
+	pair := func(change func(*http.Request)) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/relay/pair", strings.NewReader(`{"code":"","name":"Tablet"}`))
+		r.Host = "192.168.0.10:8080"
+		r.Header.Set(pairHeader, "1")
+		change(r)
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
+	}
+	w := pair(func(*http.Request) {})
+	var paired struct{ ID, Token string }
+	if err := json.Unmarshal(w.Body.Bytes(), &paired); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("pair at home = %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.checkRelay(paired.ID + ":" + paired.Token); !ok {
+		t.Error("the token from pairing at home is refused")
+	}
+	refused := map[string]func(*http.Request){
+		"from a web page":      func(r *http.Request) { r.Header.Del(pairHeader) },
+		"through a host name":  func(r *http.Request) { r.Host = "streambox.example:8080" },
+		"from another network": func(r *http.Request) { r.RemoteAddr = "203.0.113.5:4000" },
+		"through a forward":    func(r *http.Request) { r.Header.Set("X-Forwarded-For", "192.0.2.7") },
+	}
+	for name, change := range refused {
+		if w := pair(change); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "Away page") {
+			t.Errorf("pair without a code %s = %d %s", name, w.Code, w.Body.String())
+		}
+	}
+}
+
 func TestRelaysOffWithoutSecret(t *testing.T) {
 	s := newTestServer(t, Config{})
 	w := httptest.NewRecorder()
@@ -107,7 +141,7 @@ func TestAwayPage(t *testing.T) {
 	w = httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/ui/away", nil))
 	page := w.Body.String()
-	for _, want := range []string{"<svg", "/relay/pair?code=", "Tablet", "192.168.0.0/24", "9.2 Mbps", "[TV] Samsung", "Disconnect"} {
+	for _, want := range []string{"<svg", "/relay/pair?code=", "Tablet", "192.168.0.0/24", "9.2 Mbps", "[TV] Samsung", "Disconnect", "no code is needed", "streambox relay pair</code>"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("Away page lacks %q", want)
 		}

@@ -257,6 +257,20 @@ func TestPairingFile(t *testing.T) {
 	}
 }
 
+// At home the relay pairs without a code, naming the server by IP
+// address; through a host name it needs the code.
+func TestPairAtHomeWithoutCode(t *testing.T) {
+	h := newHome(t)
+	pairing, err := Pair(context.Background(), nil, h.http.URL, "", "laptop")
+	if err != nil || pairing.Name != "Home" || pairing.Token == "" {
+		t.Fatalf("pair at home = %+v, %v", pairing, err)
+	}
+	byName := strings.Replace(h.http.URL, "127.0.0.1", "localhost", 1)
+	if _, err := Pair(context.Background(), nil, byName, "", "laptop"); err == nil || !strings.Contains(err.Error(), "Away page") {
+		t.Errorf("pair through a host name without a code = %v", err)
+	}
+}
+
 func TestPairRejectsWrongCode(t *testing.T) {
 	h := newHome(t)
 	if _, err := Pair(context.Background(), nil, h.http.URL, "AAAA-AAAA", "laptop"); err == nil {

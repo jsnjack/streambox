@@ -16,9 +16,48 @@ class ProtocolTest {
             PairLink("http://192.168.1.10:8080", "ABCD-EFGH"),
             PairLink.parse("streambox://pair?server=http%3A%2F%2F192.168.1.10%3A8080&code=ABCD-EFGH"),
         )
+        // At home the code stays empty.
+        assertEquals(PairLink("http://192.168.1.10:8080", ""), PairLink.parse("", "192.168.1.10:8080"))
         assertThrows(IllegalArgumentException::class.java) { PairLink.parse("ABCD-EFGH") }
         assertThrows(IllegalArgumentException::class.java) { PairLink.parse("http://nuc:8080/relay/pair") }
         assertThrows(IllegalArgumentException::class.java) { PairLink.normalizeServer("ftp://nuc") }
+    }
+
+    /** At home the app pairs without a code, saying it is the app, not a web page. */
+    @Test
+    fun pairsWithoutACodeAtHome() {
+        FakeServer { request, response ->
+            val body = request.body.readBytes().decodeToString()
+            if (request.path == "/relay/pair" && request.headers[PAIR_HEADER] == "1" && "\"code\":\"\"" in body) {
+                response.send(200, """{"id":"relay-1","token":"token-1","name":"Home"}""".toByteArray(), "application/json")
+            } else {
+                response.sendText(403, "Enter the code from the server's Away page.")
+            }
+        }.use { home ->
+            val pairing = Upstream.pair(PairLink.parse("", home.base), "Tablet", HttpClient())
+            assertEquals(Pairing(home.base, "relay-1", "token-1", "Home"), pairing)
+        }
+    }
+
+    /** Searching at home finds the server, not other media servers or relays, which answer the same search. */
+    @Test
+    fun findsTheServerButNotRelays() {
+        fun description(name: String, maker: String) = """<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>
+            <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType><friendlyName>$name</friendlyName>
+            <manufacturer>$maker</manufacturer></device></root>"""
+        FakeServer { request, response ->
+            when (request.path) {
+                "/server.xml" -> response.sendText(200, description("Home", "StreamBox"))
+                "/relay.xml" -> response.sendText(200, description("Home (via laptop)", "StreamBox"))
+                "/nas.xml" -> response.sendText(200, description("NAS", "Synology"))
+                else -> response.sendText(404, "not found")
+            }
+        }.use { devices ->
+            val found = findServers(HttpClient()) {
+                setOf("/server.xml", "/relay.xml", "/nas.xml", "/missing.xml").map { devices.base + it }.toSet()
+            }
+            assertEquals(listOf(FoundServer("Home", devices.base)), found)
+        }
     }
 
     @Test

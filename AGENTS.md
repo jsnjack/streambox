@@ -25,7 +25,8 @@ cmd/
                               ssdp, handles signals.
   config.go                   `streambox config init` subcommand.
   relay.go                    `streambox relay` and `streambox relay pair`:
-                              flags, pairing file, size parsing.
+                              flags, pairing file, finding the server,
+                              size parsing.
   logger.go                   slog setup; defines LevelTrace and initLogger.
                               Fan-out handler: stderr (INFO or DEBUG) and an
                               optional trace file at TRACE level, set
@@ -120,7 +121,9 @@ internal/
                               the relay.
   relay/
     pairing.go                Pairing (relay.json, 0600), pair-link parsing,
-                              Pair: code → id + token.
+                              Pair: code (or none at home) → id + token.
+    discover.go               FindServers: SSDP search for StreamBox
+                              servers, relays left out.
     upstream.go               Requests to the server as a paired relay:
                               token, name and measured link speed headers;
                               /relay/state round trip; speed probe.
@@ -436,6 +439,14 @@ files themselves, not state files.
   so relays need no editing. It never writes through a symbolic link,
   which may lead into a dotfiles repository; the Away page then shows the
   line. `relay_secret = ""` keeps relays off.
+- **Pairing without a code at home.** `pairsWithoutCode` lets a request
+  pair with an empty code when it is an admin's (`isAdmin`), carries
+  `X-StreamBox-Pair` (a page on another site cannot send it without a CORS
+  preflight, which the server never answers) and names the server by IP
+  (a name could be DNS rebinding). Such a device could delete files anyway.
+  `streambox relay pair` and the app's pairing screen find servers with
+  an SSDP search for MediaServers made by StreamBox, skipping names with
+  " (via ", which are relays.
 
 ---
 

@@ -8,16 +8,20 @@ import io.github.jsnjack.streambox.R
 import io.github.jsnjack.streambox.StreamBoxApplication
 import io.github.jsnjack.streambox.core.Device
 import io.github.jsnjack.streambox.core.Failure
+import io.github.jsnjack.streambox.core.FoundServer
 import io.github.jsnjack.streambox.core.HttpClient
 import io.github.jsnjack.streambox.core.LibraryList
 import io.github.jsnjack.streambox.core.LibraryVideo
+import io.github.jsnjack.streambox.core.MEDIA_SERVER
 import io.github.jsnjack.streambox.core.NotPairedException
 import io.github.jsnjack.streambox.core.Pairing
 import io.github.jsnjack.streambox.core.PairLink
 import io.github.jsnjack.streambox.core.RelayStatus
 import io.github.jsnjack.streambox.core.TvApi
 import io.github.jsnjack.streambox.core.Upstream
+import io.github.jsnjack.streambox.core.findServers
 import io.github.jsnjack.streambox.core.json
+import io.github.jsnjack.streambox.core.ssdpSearch
 import io.github.jsnjack.streambox.platform.AppSettings
 import io.github.jsnjack.streambox.platform.AutoShare
 import io.github.jsnjack.streambox.platform.Mode
@@ -68,6 +72,10 @@ data class PairUi(
     val name: String = "",
     val busy: Boolean = false,
     val error: String? = null,
+    /** StreamBox servers that answered on this Wi-Fi: they pair without a code. */
+    val found: List<FoundServer> = emptyList(),
+    val searching: Boolean = false,
+    val searched: Boolean = false,
 )
 
 data class LibraryUi(
@@ -161,6 +169,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun editPairing(change: (PairUi) -> PairUi) = pair.update { change(it).copy(error = null) }
+
+    /** Looks for StreamBox servers on this Wi-Fi, so that pairing at home needs no address or code. */
+    fun searchServers() {
+        if (pair.value.searching) return
+        pair.update { it.copy(searching = true) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val local = networks.snapshot().local
+            val found = runCatching {
+                findServers(client) { ssdpSearch(MEDIA_SERVER, local?.shared?.iface) { socket -> local?.network?.bindSocket(socket) } }
+            }.getOrDefault(emptyList())
+            pair.update { it.copy(searching = false, searched = true, found = found) }
+        }
+    }
+
+    /** Pairs with a server found on this Wi-Fi, which needs no code. */
+    fun pairWith(server: FoundServer) {
+        pair.update { it.copy(server = server.url, code = "", error = null) }
+        pair()
+    }
 
     fun closePairing() = pair.update { it.copy(visible = false, busy = false, error = null) }
 

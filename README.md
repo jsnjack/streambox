@@ -129,16 +129,18 @@ TVs' event subscriptions itself, because the server cannot reach them.
    streambox adds one when it starts (`relay_secret = ""` keeps relays
    off). It does not write into a config file that is a symbolic link; the
    Away page then shows the line to add.
-2. On a device at home, open **Away** in the web UI (admin only) and pair
-   the laptop while it can reach the server (at home or over the VPN) with
-   the command the page shows:
+2. Pair the laptop once, at home:
 
    ```bash
-   streambox relay pair 'http://10.8.0.1:8080/relay/pair?code=ABCD-EFGH'
+   streambox relay pair
    ```
 
-   The code works for 15 minutes. The pairing is kept in
-   `~/.config/streambox/relay.json`.
+   It finds the server on the home network and pairs without a code,
+   because devices there are admins anyway. Over a VPN that ends on the
+   server, give its address instead: `streambox relay pair --server
+   10.8.0.1:8080`. From any other network, open **Away** in the web UI on
+   a device at home and run the command it shows, with a code that works
+   for 15 minutes. The pairing is kept in `~/.config/streambox/relay.json`.
 3. At her flat, with the VPN up:
 
    ```console
@@ -189,8 +191,10 @@ TVs, and a **Disconnect** button; changing `relay_secret` revokes every pairing.
 
 The **StreamBox** app (Android 10 or later) is the same relay, built for
 the device you carry. Install `streambox.apk` from the latest release (the
-Away page links it), then scan the Away page's QR code and press **Open in
-the StreamBox app** to pair. At her flat, with the VPN up:
+Away page links it) and open it at home: it lists the server on your Wi-Fi,
+and one tap on **Pair** pairs it, without a code. From elsewhere, scan the
+Away page's QR code and press **Open in the StreamBox app**. At her flat,
+with the VPN up:
 
 - **Share** checks the home server, the VPN and the Wi-Fi, then one switch
   shares with the TVs on that Wi-Fi. The notification shows how many TVs

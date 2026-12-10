@@ -85,6 +85,10 @@ func (p Pairing) Save(path string) error {
 	return os.Rename(tmp, path)
 }
 
+// pairHeader marks a pairing request from a relay, not a web page; with
+// it a device on the server's home network pairs without a code.
+const pairHeader = "X-StreamBox-Pair"
+
 // ParsePairLink splits the Away page's link
 // (http://10.8.0.1:8080/relay/pair?code=ABCD-EFGH) into the server's
 // address and the code. A bare code needs server.
@@ -107,18 +111,27 @@ func ParsePairLink(link, server string) (base, code string, err error) {
 	if server == "" {
 		return "", "", errors.New("give the server's address with --server, such as http://10.8.0.1:8080, or paste the whole link from the Away page")
 	}
+	base, err = ServerURL(server)
+	return base, link, err
+}
+
+// ServerURL turns a server address such as 10.8.0.1:8080 into its URL,
+// http://10.8.0.1:8080.
+func ServerURL(server string) (string, error) {
+	server = strings.TrimSpace(server)
 	if !strings.Contains(server, "://") {
 		server = "http://" + server
 	}
 	u, err := url.Parse(server)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return "", "", fmt.Errorf("%q is not a server address such as http://10.8.0.1:8080", server)
+		return "", fmt.Errorf("%q is not a server address such as http://10.8.0.1:8080", server)
 	}
-	return u.Scheme + "://" + u.Host, link, nil
+	return u.Scheme + "://" + u.Host, nil
 }
 
 // Pair exchanges a pairing code from the server's Away page for a token.
-// name is how the TVs will see this relay: "<server> (via <name>)".
+// On the server's home network the code may be empty. name is how the
+// TVs will see this relay: "<server> (via <name>)".
 func Pair(ctx context.Context, client *http.Client, server, code, name string) (Pairing, error) {
 	if client == nil {
 		client = http.DefaultClient
@@ -132,6 +145,7 @@ func Pair(ctx context.Context, client *http.Client, server, code, name string) (
 		return Pairing{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(pairHeader, "1")
 	resp, err := client.Do(req)
 	if err != nil {
 		return Pairing{}, fmt.Errorf("reach %s: %w (is the VPN connected?)", server, err)

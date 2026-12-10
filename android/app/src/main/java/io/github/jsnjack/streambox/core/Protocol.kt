@@ -148,10 +148,47 @@ private data class PairRequest(val code: String, val name: String)
 @Serializable
 private data class PairAnswer(val id: String = "", val token: String = "", val name: String = "")
 
+/** Marks a pairing request from the app; with it, a device on the server's home network pairs without a code. */
+const val PAIR_HEADER = "X-StreamBox-Pair"
+
+/** The SSDP search target that StreamBox servers (and relays) answer. */
+const val MEDIA_SERVER = "urn:schemas-upnp-org:device:MediaServer:1"
+
+/** A StreamBox server that answered a search on this Wi-Fi. */
+data class FoundServer(val name: String, val url: String)
+
+/**
+ * Finds the StreamBox servers on this network, so pairing at home needs no
+ * address: [search] returns the description URLs of the media servers
+ * that answer an SSDP search. Relays answer too, under the server's name
+ * with "(via …)", and are left out: they cannot pair.
+ */
+fun findServers(client: HttpClient, search: () -> Set<String>): List<FoundServer> =
+    search().mapNotNull { location -> runCatching { describeServer(client, location) }.getOrNull() }
+        .distinctBy { it.url }
+        .sortedWith(compareBy({ it.name }, { it.url }))
+
+/** Reads a device description and returns the StreamBox server it describes, or null. */
+fun describeServer(client: HttpClient, location: String): FoundServer? {
+    val xml = client.execute("GET", location, readTimeout = 3_000).use { response ->
+        if (response.status != 200) return null
+        response.text(64 * 1024)
+    }
+    val device = Xml.parse(xml).find("root")?.child("device") ?: return null
+    val name = device.textAt("friendlyName")
+    if (!device.textAt("deviceType").startsWith("urn:schemas-upnp-org:device:MediaServer:") ||
+        device.textAt("manufacturer") != "StreamBox" || " (via " in name
+    ) return null
+    val uri = runCatching { URI(location) }.getOrNull() ?: return null
+    if (uri.rawAuthority.isNullOrEmpty()) return null
+    return FoundServer(name, "${uri.scheme}://${uri.rawAuthority}")
+}
+
 /**
  * The server address and code in a pairing link: the Away page's
  * http://host:port/relay/pair?code=…, or streambox://pair?server=…&code=…
- * from its "Open in the app" button.
+ * from its "Open in the app" button. An empty [code] pairs from the
+ * server's home network.
  */
 data class PairLink(val server: String, val code: String) {
     companion object {
@@ -307,7 +344,10 @@ class Upstream(
         /** Exchanges a code from the server's Away page for a token. */
         fun pair(link: PairLink, relayName: String, client: HttpClient = HttpClient()): Pairing {
             val body = json.encodeToString(PairRequest.serializer(), PairRequest(link.code, relayName)).toByteArray()
-            val headers = Headers().apply { this["Content-Type"] = "application/json" }
+            val headers = Headers().apply {
+                this["Content-Type"] = "application/json"
+                this[PAIR_HEADER] = "1"
+            }
             val response = try {
                 client.execute("POST", link.server + "/relay/pair", headers, body)
             } catch (e: IOException) {

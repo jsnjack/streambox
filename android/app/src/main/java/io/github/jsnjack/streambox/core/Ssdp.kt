@@ -157,9 +157,16 @@ class SsdpAnnouncer(
  * Searches for TVs that accept playback commands (MediaRenderers) and
  * returns the description URLs they answer with.
  */
-fun searchRenderers(iface: NetworkInterface?, waitMs: Long = 2500, bind: (DatagramSocket) -> Unit = {}): Set<String> {
+fun searchRenderers(iface: NetworkInterface?, waitMs: Long = 2500, bind: (DatagramSocket) -> Unit = {}): Set<String> =
+    ssdpSearch("urn:schemas-upnp-org:device:MediaRenderer:1", iface, waitMs, bind)
+
+/**
+ * Sends an SSDP M-SEARCH for [target] and returns the description URLs
+ * (LOCATION) of the devices that answer within [waitMs].
+ */
+fun ssdpSearch(target: String, iface: NetworkInterface?, waitMs: Long = 2500, bind: (DatagramSocket) -> Unit = {}): Set<String> {
     val request = ("M-SEARCH * HTTP/1.1\r\nHOST: $SSDP_HOST:$SSDP_PORT\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
-        "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\nUSER-AGENT: $SERVER\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
+        "ST: $target\r\nUSER-AGENT: $SERVER\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
     val locations = LinkedHashSet<String>()
     MulticastSocket(0).use { socket ->
         bind(socket)
