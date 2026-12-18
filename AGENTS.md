@@ -69,8 +69,9 @@ internal/
     thumbnails.go             On-demand FFmpeg frame extraction, bounded
                               in-memory LRU cache, JPEG_TN HTTP endpoint.
     thumbnail_label.go        Draws the episode badge and the watched tick
-                              onto a thumbnail with a built-in bitmap font,
-                              inside the centre square that TVs keep.
+                              onto a thumbnail, anti-aliased in Go Bold
+                              (golang.org/x/image), inside the centre square
+                              that TVs keep.
     clients.go                Client family detection (Samsung by User-Agent),
                               remembered per IP for requests without one.
     diagnostics.go            Request logging middleware: INFO access line
@@ -282,10 +283,13 @@ files themselves, not state files.
   a frame at five seconds (falling back to the start for short clips) as a
   JPEG_TN image bounded to 160×160, padding frames wider than 16:9 to 16:9.
   The cache holds plain frames; `badgeThumbnail` draws badges on every
-  request in Go with a built-in bitmap font, so it needs neither FFmpeg's
-  drawtext filter nor server fonts: the episode code (`media.EpisodeCode`:
-  `S01E02`, `s1e2`, `1x02`) as `S01`/`E02`, and for a watched file a darker
-  frame and a green tick. LG crops thumbnails to their centre square and
+  request in Go, anti-aliased, with Go Bold from `golang.org/x/image`
+  (compiled into the binary), so it needs neither FFmpeg's drawtext filter
+  nor server fonts. `x/image` stays at v0.24.0, the last release that
+  supports the module's `go 1.21`. It draws the episode code
+  (`media.EpisodeCode`: `S01E02`, `s1e2`, `1x02`) as `S01`/`E02` on a
+  rounded badge, and for a watched file a darker frame and a white tick on
+  a green disc. LG crops thumbnails to their centre square and
   draws a play icon on its top-right quarter and the title on its bottom
   fifth, so badges stay inside the square and out of those zones; the 16:9
   padding keeps the square at least 90 pixels. A watched file's thumbnail

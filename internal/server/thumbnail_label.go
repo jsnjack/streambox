@@ -7,45 +7,31 @@ import (
 	"image/color"
 	"image/draw"
 	"image/jpeg"
+	"math"
 	"strings"
+	"sync"
+
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/gofont/gobold"
+	"golang.org/x/image/font/opentype"
+	"golang.org/x/image/math/fixed"
+	"golang.org/x/image/vector"
 )
 
 const (
-	labelGlyphWidth  = 5
-	labelGlyphHeight = 7
-	labelMaxScale    = 2 // 14-pixel-high text: legible on a 160-pixel thumbnail.
-	checkMaxScale    = 3 // The watched mark is one glyph and can be larger.
-	labelMargin      = 4
-	labelQuality     = 90
+	labelMaxTextHeight = 14 // capital height in pixels: legible on a 160-pixel thumbnail
+	labelMinTextHeight = 7
+	checkMaxSize       = 30 // diameter of the watched mark's disc
+	checkMinSize       = 12
+	labelMargin        = 4
+	labelQuality       = 90
 )
 
-// labelGlyphs is a 5×7 bitmap font holding only the runes media.EpisodeCode
-// produces. A built-in font avoids depending on FFmpeg's drawtext filter or
-// on fonts installed on the server.
-var labelGlyphs = map[rune][labelGlyphHeight]string{
-	'0': {".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###."},
-	'1': {"..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."},
-	'2': {".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####"},
-	'3': {"#####", "...#.", "..#..", "...#.", "....#", "#...#", ".###."},
-	'4': {"...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."},
-	'5': {"#####", "#....", "####.", "....#", "....#", "#...#", ".###."},
-	'6': {"..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###."},
-	'7': {"#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#..."},
-	'8': {".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###."},
-	'9': {".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##.."},
-	'E': {"#####", "#....", "#....", "####.", "#....", "#....", "#####"},
-	'S': {".####", "#....", "#....", ".###.", "....#", "....#", "####."},
-}
-
-// checkGlyph is the watched mark: a tick two pixels thick.
-var checkGlyph = []string{
-	"......#",
-	".....##",
-	"#...##.",
-	"##.##..",
-	".###...",
-	"..#....",
-}
+// labelFont is Go Bold, which golang.org/x/image ships as Go source, so the
+// badges need neither FFmpeg's drawtext filter nor fonts on the server.
+var labelFont = sync.OnceValues(func() (*opentype.Font, error) {
+	return opentype.Parse(gobold.TTF)
+})
 
 var (
 	labelBackground = image.NewUniform(color.NRGBA{A: 176})
@@ -68,19 +54,20 @@ const (
 
 // badgeThumbnail draws an item's badges on a JPEG thumbnail and keeps its
 // dimensions: the episode code (such as "S01E02") on two lines in a dark
-// badge, and for a file watched to the end a darker frame with a green
-// tick. A badge that does not fit is left out. With nothing to draw it
-// returns the thumbnail as is.
+// rounded badge, and for a file watched to the end a darker frame with a
+// white tick on a green disc. Text and shapes are anti-aliased. A badge
+// that does not fit is left out. With nothing to draw it returns the
+// thumbnail as is.
 func badgeThumbnail(data []byte, episode string, watched bool) ([]byte, error) {
 	if episode == "" && !watched {
 		return data, nil
 	}
 	lines := episodeLines(episode)
-	for _, line := range lines {
-		for _, r := range line {
-			if _, ok := labelGlyphs[r]; !ok {
-				return nil, fmt.Errorf("label thumbnail: no glyph for %q", r)
-			}
+	var text *labelText
+	if len(lines) > 0 {
+		var err error
+		if text, err = newLabelText(lines); err != nil {
+			return nil, err
 		}
 	}
 	frame, err := jpeg.Decode(bytes.NewReader(data))
@@ -98,35 +85,26 @@ func badgeThumbnail(data []byte, episode string, watched bool) ([]byte, error) {
 		draw.Draw(canvas, bounds, watchedShade, image.Point{}, draw.Over)
 	}
 	var episodeBadge image.Rectangle
-	if len(lines) > 0 {
+	if text != nil {
 		corner := safe.Min.Add(image.Pt(labelMargin, labelMargin))
 		area := image.Rectangle{Min: corner, Max: at(playIconLeft, titleTop)}
-		scale, badge := placeBadge(textSize(lines), labelMaxScale, func(size image.Point) image.Rectangle {
-			return image.Rectangle{Min: corner, Max: corner.Add(size)}
+		height, badge := largestFit(labelMaxTextHeight, labelMinTextHeight, func(height int) image.Rectangle {
+			return image.Rectangle{Min: corner, Max: corner.Add(text.badgeSize(height))}
 		}, func(badge image.Rectangle) bool { return badge.In(area) })
-		if scale > 0 {
+		if height > 0 {
 			episodeBadge = badge
-			draw.Draw(canvas, badge, labelBackground, image.Point{}, draw.Over)
-			for i, line := range lines {
-				left := badge.Min.Add(image.Pt(2*scale, 2*scale+i*(labelGlyphHeight+1)*scale))
-				for j, r := range line {
-					glyph := labelGlyphs[r]
-					drawGlyph(canvas, glyph[:], left.Add(image.Pt(j*(labelGlyphWidth+1)*scale, 0)), scale)
-				}
-			}
+			text.draw(canvas, badge, height)
 		}
 	}
 	if watched {
 		area := image.Rectangle{Min: at(0, playIconBottom), Max: at(100, titleTop)}.Inset(labelMargin)
 		gap := episodeBadge.Inset(-labelMargin)
-		content := image.Pt(len(checkGlyph[0]), len(checkGlyph))
-		scale, badge := placeBadge(content, checkMaxScale, func(size image.Point) image.Rectangle {
-			corner := image.Pt(safe.Max.X-labelMargin-size.X, safe.Min.Y+(safe.Dy()-size.Y)/2)
-			return image.Rectangle{Min: corner, Max: corner.Add(size)}
+		size, badge := largestFit(checkMaxSize, checkMinSize, func(size int) image.Rectangle {
+			corner := image.Pt(safe.Max.X-labelMargin-size, safe.Min.Y+(safe.Dy()-size)/2)
+			return image.Rectangle{Min: corner, Max: corner.Add(image.Pt(size, size))}
 		}, func(badge image.Rectangle) bool { return badge.In(area) && !badge.Overlaps(gap) })
-		if scale > 0 {
-			draw.Draw(canvas, badge, checkBackground, image.Point{}, draw.Over)
-			drawGlyph(canvas, checkGlyph, badge.Min.Add(image.Pt(2*scale, 2*scale)), scale)
+		if size > 0 {
+			drawCheck(canvas, badge)
 		}
 	}
 	var output bytes.Buffer
@@ -155,40 +133,153 @@ func centreSquare(bounds image.Rectangle) image.Rectangle {
 	return image.Rectangle{Min: corner, Max: corner.Add(image.Pt(side, side))}
 }
 
-// textSize returns the unscaled size of lines of label glyphs, with one
-// pixel between glyphs and between lines.
-func textSize(lines []string) image.Point {
-	width := 0
-	for _, line := range lines {
-		width = max(width, len(line)*(labelGlyphWidth+1)-1)
-	}
-	return image.Pt(width, len(lines)*(labelGlyphHeight+1)-1)
-}
-
-// placeBadge returns the largest scale up to maxScale at which a badge
-// for content, plus a padding of two scaled pixels on every side, placed
-// by place, is accepted by fits, and the badge at that scale. It returns
-// a scale of 0 when no scale fits.
-func placeBadge(content image.Point, maxScale int, place func(size image.Point) image.Rectangle, fits func(image.Rectangle) bool) (int, image.Rectangle) {
-	for scale := maxScale; scale > 0; scale-- {
-		badge := place(content.Add(image.Pt(4, 4)).Mul(scale))
-		if fits(badge) {
-			return scale, badge
+// largestFit returns the largest size from maxSize down to minSize whose
+// badge, placed by place, is accepted by fits, and that badge. It returns
+// a size of 0 when none fits.
+func largestFit(maxSize, minSize int, place func(size int) image.Rectangle, fits func(image.Rectangle) bool) (int, image.Rectangle) {
+	for size := maxSize; size >= minSize; size-- {
+		if badge := place(size); fits(badge) {
+			return size, badge
 		}
 	}
 	return 0, image.Rectangle{}
 }
 
-// drawGlyph draws the '#' pixels of a bitmap glyph in white, each as a
-// scale×scale square, with the glyph's top-left corner at origin.
-func drawGlyph(canvas *image.RGBA, rows []string, origin image.Point, scale int) {
-	for y, row := range rows {
-		for x, pixel := range row {
-			if pixel != '#' {
-				continue
+// labelText is the episode code, measured and drawn in Go Bold at a given
+// capital height. Every rune in it is a capital letter or a digit, so the
+// capital height is the height of the ink.
+type labelText struct {
+	font  *opentype.Font
+	lines []string
+	// capRatio is the capital height per pixel of font size.
+	capRatio float64
+}
+
+func newLabelText(lines []string) (*labelText, error) {
+	f, err := labelFont()
+	if err != nil {
+		return nil, fmt.Errorf("parse label font: %w", err)
+	}
+	t := &labelText{font: f, lines: lines}
+	face, err := t.face(100)
+	if err != nil {
+		return nil, err
+	}
+	t.capRatio = float64(face.Metrics().CapHeight) / 64 / 100
+	for _, line := range lines {
+		for _, r := range line {
+			if _, ok := face.GlyphAdvance(r); !ok {
+				return nil, fmt.Errorf("label thumbnail: no glyph for %q", r)
 			}
-			dot := image.Rect(0, 0, scale, scale).Add(origin.Add(image.Pt(x*scale, y*scale)))
-			draw.Draw(canvas, dot, labelForeground, image.Point{}, draw.Src)
 		}
 	}
+	return t, nil
+}
+
+// face returns Go Bold at size pixels. An opentype face holds no
+// resources, so callers do not close it.
+func (t *labelText) face(size float64) (font.Face, error) {
+	face, err := opentype.NewFace(t.font, &opentype.FaceOptions{Size: size, DPI: 72, Hinting: font.HintingFull})
+	if err != nil {
+		return nil, fmt.Errorf("label font face: %w", err)
+	}
+	return face, nil
+}
+
+// spacing returns the padding around the text and the gap between lines
+// for a capital height.
+func (t *labelText) spacing(height int) (padding, gap int) {
+	return max(2, height*2/7), max(2, height*3/7)
+}
+
+// badgeSize returns the size of the badge for the text at a capital height.
+func (t *labelText) badgeSize(height int) image.Point {
+	face, err := t.face(float64(height) / t.capRatio)
+	if err != nil {
+		return image.Pt(math.MaxInt32/2, math.MaxInt32/2) // fits nowhere
+	}
+	width := 0
+	for _, line := range t.lines {
+		width = max(width, font.MeasureString(face, line).Ceil())
+	}
+	padding, gap := t.spacing(height)
+	return image.Pt(width+2*padding, len(t.lines)*height+(len(t.lines)-1)*gap+2*padding)
+}
+
+// draw paints the rounded badge and the text, each line centred in it.
+func (t *labelText) draw(canvas *image.RGBA, badge image.Rectangle, height int) {
+	padding, gap := t.spacing(height)
+	fillRoundedRect(canvas, badge, float32(padding)+1, labelBackground)
+	face, err := t.face(float64(height) / t.capRatio)
+	if err != nil {
+		return
+	}
+	drawer := font.Drawer{Dst: canvas, Src: labelForeground, Face: face}
+	for i, line := range t.lines {
+		width := drawer.MeasureString(line)
+		left := fixed.I(badge.Min.X) + (fixed.I(badge.Dx())-width)/2
+		baseline := badge.Min.Y + padding + (i+1)*height + i*gap
+		drawer.Dot = fixed.Point26_6{X: left, Y: fixed.I(baseline)}
+		drawer.DrawString(line)
+	}
+}
+
+// fillRoundedRect fills r with src, its corners rounded by radius, with
+// anti-aliased edges.
+func fillRoundedRect(canvas *image.RGBA, r image.Rectangle, radius float32, src image.Image) {
+	w, h := float32(r.Dx()), float32(r.Dy())
+	radius = min(radius, w/2, h/2)
+	z := vector.NewRasterizer(r.Dx(), r.Dy())
+	z.MoveTo(radius, 0)
+	z.LineTo(w-radius, 0)
+	z.QuadTo(w, 0, w, radius)
+	z.LineTo(w, h-radius)
+	z.QuadTo(w, h, w-radius, h)
+	z.LineTo(radius, h)
+	z.QuadTo(0, h, 0, h-radius)
+	z.LineTo(0, radius)
+	z.QuadTo(0, 0, radius, 0)
+	z.ClosePath()
+	z.Draw(canvas, r, src, image.Point{})
+}
+
+// drawCheck draws the watched mark in the square r: a green disc with a
+// white tick.
+func drawCheck(canvas *image.RGBA, r image.Rectangle) {
+	side := float32(r.Dx())
+	disc := vector.NewRasterizer(r.Dx(), r.Dy())
+	// A circle from four cubic Béziers, with control points 0.5523 of the
+	// radius along the tangents: within 0.03% of round.
+	c := side / 2
+	k := c * 0.5523
+	disc.MoveTo(side, c)
+	disc.CubeTo(side, c+k, c+k, side, c, side)
+	disc.CubeTo(c-k, side, 0, c+k, 0, c)
+	disc.CubeTo(0, c-k, c-k, 0, c, 0)
+	disc.CubeTo(c+k, 0, side, c-k, side, c)
+	disc.ClosePath()
+	disc.Draw(canvas, r, checkBackground, image.Point{})
+
+	// The tick: two strokes as quadrilaterals, each extended by half the
+	// stroke width at the elbow so the corner is filled.
+	tick := vector.NewRasterizer(r.Dx(), r.Dy())
+	half := side * 0.065
+	points := [3][2]float32{{0.28, 0.52}, {0.44, 0.68}, {0.73, 0.36}}
+	for i := 0; i < 2; i++ {
+		x0, y0 := points[i][0]*side, points[i][1]*side
+		x1, y1 := points[i+1][0]*side, points[i+1][1]*side
+		length := float32(math.Hypot(float64(x1-x0), float64(y1-y0)))
+		dx, dy := (x1-x0)/length*half, (y1-y0)/length*half
+		if i == 0 {
+			x1, y1 = x1+dx, y1+dy
+		} else {
+			x0, y0 = x0-dx, y0-dy
+		}
+		tick.MoveTo(x0-dy, y0+dx)
+		tick.LineTo(x1-dy, y1+dx)
+		tick.LineTo(x1+dy, y1-dx)
+		tick.LineTo(x0+dy, y0-dx)
+		tick.ClosePath()
+	}
+	tick.Draw(canvas, r, labelForeground, image.Point{})
 }

@@ -169,7 +169,7 @@ func TestBadgeThumbnailFits(t *testing.T) {
 		{name: "frame too small for the episode", width: 20, height: 20, episode: "S01E02", wantUnchanged: true},
 		{name: "frame too small for the tick is still shaded", width: 12, height: 12, watched: true},
 		{name: "nothing to draw", width: 160, height: 90, wantUnchanged: true},
-		{name: "rune without glyph", width: 160, height: 90, episode: "S01x02", wantErr: true},
+		{name: "rune without glyph", width: 160, height: 90, episode: "S01☃02", wantErr: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			source := grayJPEG(t, test.width, test.height)
@@ -201,6 +201,14 @@ func TestBadgeThumbnailFits(t *testing.T) {
 	}
 }
 
+// TestLabelFontHasEpisodeRunes checks that Go Bold draws every rune
+// media.EpisodeCode produces.
+func TestLabelFontHasEpisodeRunes(t *testing.T) {
+	if _, err := newLabelText([]string{"0123456789", "SE"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEpisodeLines(t *testing.T) {
 	for episode, want := range map[string][]string{
 		"S01E02":  {"S01", "E02"},
@@ -215,33 +223,6 @@ func TestEpisodeLines(t *testing.T) {
 		for i := range got {
 			if got[i] != want[i] {
 				t.Errorf("episodeLines(%q) = %q, want %q", episode, got, want)
-			}
-		}
-	}
-}
-
-func TestThumbnailLabelGlyphs(t *testing.T) {
-	for _, r := range "0123456789SE" {
-		t.Run(string(r), func(t *testing.T) {
-			glyph, ok := labelGlyphs[r]
-			if !ok {
-				t.Fatal("missing glyph")
-			}
-			checkGlyphRows(t, glyph[:], labelGlyphWidth)
-		})
-	}
-	t.Run("tick", func(t *testing.T) { checkGlyphRows(t, checkGlyph, len(checkGlyph[0])) })
-}
-
-func checkGlyphRows(t *testing.T, rows []string, width int) {
-	t.Helper()
-	for y, row := range rows {
-		if len(row) != width {
-			t.Errorf("row %d has %d pixels, want %d", y, len(row), width)
-		}
-		for _, pixel := range row {
-			if pixel != '#' && pixel != '.' {
-				t.Errorf("row %d has pixel %q, want '#' or '.'", y, pixel)
 			}
 		}
 	}

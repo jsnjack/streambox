@@ -27,7 +27,7 @@ const (
 	thumbnailFeatures = "DLNA.ORG_PN=JPEG_TN;DLNA.ORG_OP=01;DLNA.ORG_CI=1;DLNA.ORG_FLAGS=00F00000000000000000000000000000"
 	// thumbnailVersion is part of the ETag. Bump it when the image content
 	// changes so browsers that revalidate a cached thumbnail fetch the new one.
-	thumbnailVersion = 3
+	thumbnailVersion = 4
 	// thumbnailWatchedSuffix ends the thumbnail path of a file watched to the
 	// end. TVs cache thumbnails by URL, so a new URL makes them fetch the
 	// image with the watched badge. Both paths serve the current state.
