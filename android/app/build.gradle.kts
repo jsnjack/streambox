@@ -52,6 +52,14 @@ android {
     }
 }
 
+// Every resolved library, direct or transitive, must match gradle.lockfile,
+// so a build cannot use a version nobody reviewed; `make lock` writes it.
+// Strict: a configuration missing from the lockfile fails the build too.
+dependencyLocking {
+    lockAllConfigurations()
+    lockMode.set(LockMode.STRICT)
+}
+
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2026.09.00"))
     implementation("androidx.compose.ui:ui")

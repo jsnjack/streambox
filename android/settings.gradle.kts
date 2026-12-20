@@ -11,6 +11,12 @@ pluginManagement {
         gradlePluginPortal()
     }
 }
+// Locks the settings plugins to settings-gradle.lockfile; `make lock` writes it.
+buildscript {
+    configurations.classpath {
+        resolutionStrategy.activateDependencyLocking()
+    }
+}
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {

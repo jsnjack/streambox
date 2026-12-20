@@ -107,6 +107,11 @@ apps (AGENTS.android.md).
 | Kotlin | 2.4.21 |
 | Compose BOM | 2026.09.00 |
 
+The `*.lockfile`s under `android/` pin every library and Gradle plugin,
+transitive ones included, and the build fails when a resolved version differs
+from them. After changing a dependency or the toolchain, run `make lock` from
+the repository root and commit the lockfiles with the change.
+
 ## Bootstrap a fresh Fedora machine
 
 ```bash
@@ -136,6 +141,7 @@ From the repository root:
 |---|---|
 | `make apk` | Debug APK at `bin/streambox.apk`, versioned from `monova`. |
 | `make android-check` | The APK, the JVM tests and Android lint. |
+| `make lock` | Writes the Gradle lockfiles again after a dependency or toolchain change. |
 | `make install` | `adb install -r bin/streambox.apk` on the connected device. |
 | `make logs` | `adb logcat -s StreamBox`: relay events, TV commands, errors. The pairing token is never logged. |
 | `make release-apk` | Minified, non-debuggable APK at `bin/release/streambox.apk`, signed with the personal app key and checked against `APP_CERT_SHA256`. |

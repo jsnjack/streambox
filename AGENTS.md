@@ -204,6 +204,7 @@ android/                      The Android app (Kotlin, android/README.md):
 ```bash
 make check                            # full validation gate (fmt+vet+build+test+lint)
 make android-check                    # Android APK, JVM tests, lint (android/README.md)
+make lock                             # rewrite the Gradle lockfiles
 make build                            # multi-arch binaries under bin/
 ./streambox                           # INFO+ on stderr
 ./streambox --debug                   # DEBUG+ on stderr
