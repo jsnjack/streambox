@@ -108,7 +108,8 @@ internal/
                               auto-regen state machine.
   renderer/
     discovery.go              Finder: M-SEARCH for MediaRenderers on the SSDP
-                              interfaces, device descriptions, 30 s cache.
+                              interfaces, device descriptions, no speakers,
+                              30 s cache.
     control.go                Controller: AVTransport/RenderingControl SOAP
                               (play, pause, seek, stop, status, volume) and
                               the Samsung retry ladder in Play.
@@ -353,7 +354,8 @@ files themselves, not state files.
   tracked by the TV's own `/files` requests, as for browsing. TV searches
   go out from the SSDP socket (`ssdp.Server.Search`): TVs answer to the
   M-SEARCH's port, and a firewall open only for UDP 1900 drops answers to
-  a random one.
+  a random one. Renderers whose `GetProtocolInfo` sink has no `video/`
+  (Sonos) are left out.
 - **Admins and viewers.** Delete, rescan, restart, regenerate UUID and the
   Activity page are admin-only (`Server.adminAction`: POST, same origin,
   `isAdmin`). A request is an admin's when its remote IP is in

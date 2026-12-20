@@ -30,10 +30,12 @@ type fakeTV struct {
 	position     string
 	duration     string
 	volume       int
+	sink         string // what GetProtocolInfo lists
 }
 
 func newFakeTV(t *testing.T, manufacturer string) (*fakeTV, *httptest.Server) {
-	tv := &fakeTV{t: t, manufacturer: manufacturer, state: "NO_MEDIA_PRESENT", position: "0:00:00", duration: "0:00:00", volume: 12}
+	tv := &fakeTV{t: t, manufacturer: manufacturer, state: "NO_MEDIA_PRESENT", position: "0:00:00", duration: "0:00:00", volume: 12,
+		sink: "http-get:*:audio/mpeg:*,http-get:*:video/x-matroska:*"}
 	server := httptest.NewServer(tv)
 	t.Cleanup(server.Close)
 	return tv, server
@@ -49,6 +51,7 @@ const fakeDescription = `<?xml version="1.0"?>
 <serviceList>
 <service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/rc</controlURL></service>
 <service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>av</controlURL></service>
+<service><serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType><controlURL>/cm</controlURL></service>
 </serviceList></device></deviceList></device></root>`
 
 func (tv *fakeTV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +113,8 @@ func (tv *fakeTV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "SetVolume":
 		_, _ = fmt.Sscan(args["DesiredVolume"], &tv.volume)
 		reply("")
+	case "GetProtocolInfo":
+		reply("<Source></Source><Sink>" + escape(tv.sink) + "</Sink>")
 	default:
 		fault(401)
 	}
@@ -453,5 +458,25 @@ func TestFinderUsesItsSearch(t *testing.T) {
 	}
 	if len(targets) != 1 || targets[0] != mediaRendererType {
 		t.Errorf("searched for %v", targets)
+	}
+}
+
+func TestFinderLeavesOutSpeakers(t *testing.T) {
+	for _, test := range []struct {
+		name, sink string
+		listed     bool
+	}{
+		{"TV", "http-get:*:audio/mpeg:*,http-get:*:video/mp4:DLNA.ORG_PN=AVC_MP4_HP_HD_AAC", true},
+		{"speaker", "http-get:*:audio/mpeg:*,x-rincon-playlist:*:*:*", false},
+		{"silent", "", true},
+	} {
+		tv, server := newFakeTV(t, "Maker")
+		tv.sink = test.sink
+		finder := &Finder{Client: server.Client(), Search: func(string, time.Duration) ([]string, error) {
+			return []string{server.URL + "/description.xml"}, nil
+		}}
+		if listed := len(finder.Devices(context.Background(), true)) == 1; listed != test.listed {
+			t.Errorf("%s: listed = %v, want %v", test.name, listed, test.listed)
+		}
 	}
 }

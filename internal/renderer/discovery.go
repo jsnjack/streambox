@@ -28,6 +28,7 @@ const (
 	mediaRendererType = "urn:schemas-upnp-org:device:MediaRenderer:1"
 	avTransportType   = "urn:schemas-upnp-org:service:AVTransport:1"
 	renderingType     = "urn:schemas-upnp-org:service:RenderingControl:1"
+	connectionType    = "urn:schemas-upnp-org:service:ConnectionManager:1"
 	descriptionLimit  = 256 << 10
 	// searchWait is how long a search listens for answers. UPnP devices
 	// answer within MX seconds of an M-SEARCH.
@@ -48,7 +49,9 @@ type Device struct {
 	// Control URLs, absolute.
 	AVTransport      string `json:"-"`
 	RenderingControl string `json:"-"`
-	seen             time.Time
+	// connectionManager is the ConnectionManager control URL, or "".
+	connectionManager string
+	seen              time.Time
 }
 
 // Samsung reports whether the device is a Samsung TV, which needs the
@@ -193,6 +196,10 @@ func (f *Finder) search(ctx context.Context) ([]Device, error) {
 				slog.Debug("read TV description", "location", location, "err", err)
 				return
 			}
+			if !playsVideo(ctx, client, device) {
+				slog.Debug("leave out a renderer that plays no video", "name", device.Name, "location", location)
+				return
+			}
 			mu.Lock()
 			devices = append(devices, device)
 			mu.Unlock()
@@ -200,6 +207,23 @@ func (f *Finder) search(ctx context.Context) ([]Device, error) {
 	}
 	wg.Wait()
 	return devices, nil
+}
+
+// playsVideo reports whether a renderer lists a video format among those
+// it plays (ConnectionManager GetProtocolInfo), so that speakers such as a
+// Sonos stay out of the list of TVs. A renderer that does not answer, or
+// lists nothing, counts as a TV.
+func playsVideo(ctx context.Context, client *http.Client, device Device) bool {
+	if device.connectionManager == "" {
+		return true
+	}
+	answer, err := (&Controller{Client: client}).call(ctx, device.connectionManager, connectionType, "GetProtocolInfo", nil)
+	if err != nil {
+		slog.Debug("ask a renderer what it plays", "name", device.Name, "err", err)
+		return true
+	}
+	sink := strings.ToLower(answer["Sink"])
+	return sink == "" || strings.Contains(sink, ":video/")
 }
 
 // locations returns the description URLs of the MediaRenderers that answer
@@ -347,6 +371,8 @@ func Describe(ctx context.Context, client *http.Client, location string) (Device
 					device.AVTransport = control.String()
 				case strings.HasPrefix(service.Type, "urn:schemas-upnp-org:service:RenderingControl:"):
 					device.RenderingControl = control.String()
+				case strings.HasPrefix(service.Type, "urn:schemas-upnp-org:service:ConnectionManager:"):
+					device.connectionManager = control.String()
 				}
 			}
 			return device, device.AVTransport != "" && device.ID != ""

@@ -110,7 +110,8 @@ position every second.
 
 The search for TVs goes out from the SSDP port, UDP 1900, so the TVs
 answer to that port: a firewall that lets SSDP in (such as
-`firewall-cmd --add-port=1900/udp`) lets their answers in too.
+`firewall-cmd --add-port=1900/udp`) lets their answers in too. Speakers
+that play no video, such as Sonos, are left out of the list.
 
 Samsung TVs ask once whether to allow the device: choose **Allow** with the
 remote. To stop the question, set Settings → General → External Device
