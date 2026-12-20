@@ -142,7 +142,8 @@ internal/
   ssdp/
     ssdp.go                   SSDP multicast discovery: NOTIFY broadcasts on
                               all physical IPv4 interfaces, M-SEARCH replies,
-                              10s alive cadence, byebye-on-shutdown.
+                              10s alive cadence, byebye-on-shutdown, Search
+                              from port 1900.
 android/                      The Android app (Kotlin, android/README.md):
   core/                       The relay in plain Kotlin, JVM-tested: HTTP,
                               XML, SSDP, GENA, read-ahead cache, TV control,
@@ -349,7 +350,10 @@ files themselves, not state files.
   401/403 and UPnP 606 to `ErrNotAllowed` (Samsung's Allow prompt). The
   session poller ends a session 10 s after the TV stops, or plays
   `Library.Next` when it stopped within 30 s of the end. Watching is
-  tracked by the TV's own `/files` requests, as for browsing.
+  tracked by the TV's own `/files` requests, as for browsing. TV searches
+  go out from the SSDP socket (`ssdp.Server.Search`): TVs answer to the
+  M-SEARCH's port, and a firewall open only for UDP 1900 drops answers to
+  a random one.
 - **Admins and viewers.** Delete, rescan, restart, regenerate UUID and the
   Activity page are admin-only (`Server.adminAction`: POST, same origin,
   `isAdmin`). A request is an admin's when its remote IP is in

@@ -439,3 +439,19 @@ func waitFor(t *testing.T, done func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestFinderUsesItsSearch(t *testing.T) {
+	_, server := newFakeTV(t, "LG Electronics")
+	var targets []string
+	finder := &Finder{Client: server.Client(), Search: func(target string, wait time.Duration) ([]string, error) {
+		targets = append(targets, target)
+		return []string{server.URL + "/description.xml"}, nil
+	}}
+	devices := finder.Devices(context.Background(), true)
+	if len(devices) != 1 || devices[0].ID != "uuid:tv-1" {
+		t.Fatalf("devices = %+v", devices)
+	}
+	if len(targets) != 1 || targets[0] != mediaRendererType {
+		t.Errorf("searched for %v", targets)
+	}
+}

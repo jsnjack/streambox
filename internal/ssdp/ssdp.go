@@ -3,6 +3,7 @@ package ssdp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -30,6 +31,10 @@ const (
 
 type entry struct{ nt, usn string }
 
+// ErrNotListening is what Search returns before Start has bound the SSDP
+// port, for example when another program holds it.
+var ErrNotListening = errors.New("ssdp: not listening on the SSDP port")
+
 // Server handles SSDP multicast discovery for the media server device.
 type Server struct {
 	mu       sync.RWMutex
@@ -39,11 +44,24 @@ type Server struct {
 	aliveCh  chan struct{}
 	conn     *net.UDPConn     // set once in Start; read by UpdateIdentity
 	pc       *ipv4.PacketConn // set during Start
+	// port is the port Start listens on and group where NOTIFY and
+	// M-SEARCH go: 1900 and the SSDP multicast group, except in tests.
+	port  int
+	group *net.UDPAddr
+	// sendMu keeps the multicast interface a sender chose until its
+	// messages are out.
+	sendMu sync.Mutex
+	// searches receive the answers to Search's M-SEARCH requests.
+	searchMu sync.Mutex
+	searches map[chan string]struct{}
 }
 
 // New creates a new SSDP server. iface may be nil for auto-detection.
 func New(uuid, location string, iface *net.Interface) *Server {
-	return &Server{uuid: uuid, location: location, iface: iface, aliveCh: make(chan struct{}, 1)}
+	return &Server{
+		uuid: uuid, location: location, iface: iface, aliveCh: make(chan struct{}, 1),
+		port: ssdpPort, group: &net.UDPAddr{IP: net.ParseIP(ssdpIP), Port: ssdpPort},
+	}
 }
 
 // SendAlive triggers an immediate ssdp:alive NOTIFY burst.
@@ -82,9 +100,9 @@ func buildEntries(uuid string) []entry {
 
 // Start listens for M-SEARCH requests and sends NOTIFY announcements until ctx is done.
 func (s *Server) Start(ctx context.Context) error {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: ssdpPort})
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: s.port})
 	if err != nil {
-		return fmt.Errorf("listen udp4 :%d: %w", ssdpPort, err)
+		return fmt.Errorf("listen udp4 :%d: %w", s.port, err)
 	}
 	defer func() {
 		if cerr := conn.Close(); cerr != nil {
@@ -92,7 +110,7 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}()
 	slog.Debug("ssdp: listening",
-		slog.Int("port", ssdpPort),
+		slog.Int("port", s.port),
 		slog.String("location", s.location))
 
 	pc := ipv4.NewPacketConn(conn)
@@ -155,8 +173,111 @@ func (s *Server) Start(ctx context.Context) error {
 			slog.Warn("ssdp read failed", slog.Any("err", err))
 			continue
 		}
-		go s.handle(conn, src, string(buf[:n]))
+		msg := string(buf[:n])
+		if strings.HasPrefix(msg, "HTTP/") {
+			s.deliver(msg)
+			continue
+		}
+		go s.handle(conn, src, msg)
 	}
+}
+
+// Search sends an M-SEARCH for target, such as
+// urn:schemas-upnp-org:device:MediaRenderer:1, from the server's own
+// socket, and returns the description URLs (LOCATION) of the devices that
+// answer within wait. Devices answer to the port a search comes from, so
+// these answers come to the SSDP port, which a firewall that lets SSDP in
+// allows. It drops answers to the random port of a separate socket.
+func (s *Server) Search(target string, wait time.Duration) ([]string, error) {
+	s.mu.RLock()
+	conn := s.conn
+	s.mu.RUnlock()
+	if conn == nil {
+		return nil, ErrNotListening
+	}
+	answers := make(chan string, 64)
+	s.searchMu.Lock()
+	if s.searches == nil {
+		s.searches = make(map[chan string]struct{})
+	}
+	s.searches[answers] = struct{}{}
+	s.searchMu.Unlock()
+	defer func() {
+		s.searchMu.Lock()
+		delete(s.searches, answers)
+		s.searchMu.Unlock()
+	}()
+
+	// Devices answer within MX seconds; leave time for the answer to arrive.
+	mx := min(max(int((wait-500*time.Millisecond)/time.Second), 1), 5)
+	request := []byte(fmt.Sprintf("M-SEARCH * HTTP/1.1\r\nHOST: %s:%d\r\nMAN: \"ssdp:discover\"\r\nMX: %d\r\nST: %s\r\n"+
+		"USER-AGENT: Linux/1.0 UPnP/1.1 StreamBox/1.0\r\n\r\n", ssdpIP, ssdpPort, mx, target))
+	send := func() {
+		for _, iface := range s.activeIfaces() {
+			s.sendMu.Lock()
+			if s.pc != nil {
+				_ = s.pc.SetMulticastInterface(iface)
+			}
+			if _, err := conn.WriteToUDP(request, s.group); err != nil {
+				slog.Debug("ssdp: send search", slog.String("iface", iface.Name), slog.Any("err", err))
+			}
+			s.sendMu.Unlock()
+		}
+	}
+	// UDP may drop a packet; ask twice.
+	send()
+	again := time.AfterFunc(300*time.Millisecond, send)
+	defer again.Stop()
+
+	timeout := time.NewTimer(wait)
+	defer timeout.Stop()
+	seen := make(map[string]bool)
+	var locations []string
+	for {
+		select {
+		case answer := <-answers:
+			if !sameType(ssdpHeader(answer, "ST"), target) {
+				continue
+			}
+			if location := ssdpHeader(answer, "LOCATION"); strings.HasPrefix(location, "http://") && !seen[location] {
+				seen[location] = true
+				locations = append(locations, location)
+			}
+		case <-timeout.C:
+			return locations, nil
+		}
+	}
+}
+
+// deliver passes an answer to an M-SEARCH to every running Search.
+func (s *Server) deliver(answer string) {
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
+	for answers := range s.searches {
+		select {
+		case answers <- answer:
+		default: // the search has more answers than it can read; drop this one
+		}
+	}
+}
+
+// sameType reports whether an answer's ST matches the search target. A
+// device may answer with its own version of the type, such as
+// MediaRenderer:2 for a search for MediaRenderer:1.
+func sameType(st, target string) bool {
+	if target == "ssdp:all" || strings.EqualFold(st, target) {
+		return true
+	}
+	if !strings.HasPrefix(target, "urn:") {
+		return false
+	}
+	cut := func(t string) string {
+		if i := strings.LastIndex(t, ":"); i >= 0 {
+			return t[:i]
+		}
+		return t
+	}
+	return strings.EqualFold(cut(st), cut(target))
 }
 
 func (s *Server) handle(conn *net.UDPConn, src *net.UDPAddr, msg string) {
@@ -210,14 +331,15 @@ func (s *Server) notify(conn *net.UDPConn, alive bool) {
 }
 
 func (s *Server) notifyAs(conn *net.UDPConn, alive bool, uuid, location string) {
-	dst := &net.UDPAddr{IP: net.ParseIP(ssdpIP), Port: ssdpPort}
 	for _, iface := range s.activeIfaces() {
+		s.sendMu.Lock()
 		if s.pc != nil {
 			if err := s.pc.SetMulticastInterface(iface); err != nil {
 				slog.Log(context.Background(), loglevel.LevelTrace, "ssdp: set multicast interface", "iface", iface.Name, "err", err)
 			}
 		}
-		s.notifyTo(conn, dst, alive, uuid, location)
+		s.notifyTo(conn, s.group, alive, uuid, location)
+		s.sendMu.Unlock()
 	}
 }
 

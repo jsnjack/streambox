@@ -70,6 +70,13 @@ func (d Device) Host() string {
 type Finder struct {
 	// Interfaces returns the interfaces to search on.
 	Interfaces func() []*net.Interface
+	// Search, when set, sends the M-SEARCH and returns the description
+	// URLs of the devices that answer within wait. The server and the
+	// relay send it from their SSDP socket on port 1900 (ssdp.Server.
+	// Search): a firewall that lets SSDP in drops answers to the random
+	// port the package's Search uses. When it fails, the Finder searches
+	// from a random port.
+	Search func(target string, wait time.Duration) ([]string, error)
 	// Client fetches device descriptions; nil uses a 3-second timeout.
 	Client *http.Client
 
@@ -166,11 +173,7 @@ func (f *Finder) Add(device Device) {
 // search sends M-SEARCH for MediaRenderers on every interface and reads
 // the descriptions of the devices that answer.
 func (f *Finder) search(ctx context.Context) ([]Device, error) {
-	var interfaces []*net.Interface
-	if f.Interfaces != nil {
-		interfaces = f.Interfaces()
-	}
-	locations, err := Search(interfaces, mediaRendererType)
+	locations, err := f.locations()
 	if err != nil {
 		return nil, err
 	}
@@ -197,6 +200,23 @@ func (f *Finder) search(ctx context.Context) ([]Device, error) {
 	}
 	wg.Wait()
 	return devices, nil
+}
+
+// locations returns the description URLs of the MediaRenderers that answer
+// a search.
+func (f *Finder) locations() ([]string, error) {
+	if f.Search != nil {
+		locations, err := f.Search(mediaRendererType, searchWait)
+		if err == nil {
+			return locations, nil
+		}
+		slog.Debug("search for TVs from the SSDP port", "err", err)
+	}
+	var interfaces []*net.Interface
+	if f.Interfaces != nil {
+		interfaces = f.Interfaces()
+	}
+	return Search(interfaces, mediaRendererType)
 }
 
 // Search sends an SSDP M-SEARCH for target, such as

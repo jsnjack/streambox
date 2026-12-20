@@ -128,12 +128,22 @@ func New(cfg Config) (*Relay, error) {
 			http.Error(w, "The home server does not answer. Is the VPN on the relay connected?", http.StatusBadGateway)
 		},
 	}
-	r.finder = &renderer.Finder{Interfaces: func() []*net.Interface {
-		if r.network.Interface == nil {
-			return nil
-		}
-		return []*net.Interface{r.network.Interface}
-	}}
+	r.finder = &renderer.Finder{
+		Interfaces: func() []*net.Interface {
+			if r.network.Interface == nil {
+				return nil
+			}
+			return []*net.Interface{r.network.Interface}
+		},
+		// From the announcing socket, so that a firewall on this machine
+		// that lets SSDP in lets the TVs' answers in too.
+		Search: func(target string, wait time.Duration) ([]string, error) {
+			if r.announce == nil {
+				return nil, ssdp.ErrNotListening
+			}
+			return r.announce.Search(target, wait)
+		},
+	}
 	r.tv = &renderer.API{Finder: r.finder, Library: remoteLibrary{r.up}, Port: cfg.Port, Prepare: r.prepare, Hold: r.hold}
 	if cfg.CacheDir != "" {
 		cache, err := newCache(cfg.CacheDir, cfg.CacheSize, r.up)

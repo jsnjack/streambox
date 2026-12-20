@@ -76,6 +76,10 @@ type Config struct {
 	// TVInterfaces returns the interfaces to look for TVs on; nil uses
 	// every physical interface.
 	TVInterfaces func() []*net.Interface
+	// TVSearch sends the search for TVs from the SSDP socket, so that the
+	// answers pass a firewall that lets SSDP in (renderer.Finder.Search);
+	// nil searches from a random port.
+	TVSearch func(target string, wait time.Duration) ([]string, error)
 	// PlaybackDir holds browser conversion buffers; buffers left there by an
 	// earlier run are removed at start. Empty uses the system temp directory.
 	PlaybackDir string
@@ -161,7 +165,7 @@ func New(cfg Config) *Server {
 	if interfaces == nil {
 		interfaces = func() []*net.Interface { return ssdp.Interfaces(nil) }
 	}
-	s.tv = &renderer.API{Finder: &renderer.Finder{Interfaces: interfaces}, Library: tvLibrary{s}, Port: cfg.Port}
+	s.tv = &renderer.API{Finder: &renderer.Finder{Interfaces: interfaces, Search: cfg.TVSearch}, Library: tvLibrary{s}, Port: cfg.Port}
 	s.mux.HandleFunc("/device.xml", s.deviceDesc)
 	s.mux.HandleFunc("/contentdirectory.xml", s.contentDirSCPD)
 	s.mux.HandleFunc("/connectionmanager.xml", s.connMgrSCPD)
