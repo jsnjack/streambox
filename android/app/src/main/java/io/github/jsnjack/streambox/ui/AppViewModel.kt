@@ -177,7 +177,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val local = networks.snapshot().local
             val found = runCatching {
-                findServers(client) { ssdpSearch(MEDIA_SERVER, local?.shared?.iface) { socket -> local?.network?.bindSocket(socket) } }
+                findServers(client) {
+                    ssdpSearch(MEDIA_SERVER, local?.shared?.iface, hosts = local?.neighbours.orEmpty()) { socket -> local?.network?.bindSocket(socket) }
+                }
             }.getOrDefault(emptyList())
             pair.update { it.copy(searching = false, searched = true, found = found) }
         }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -479,4 +480,36 @@ func TestFinderLeavesOutSpeakers(t *testing.T) {
 			t.Errorf("%s: listed = %v, want %v", test.name, listed, test.listed)
 		}
 	}
+}
+
+// A device that the network's multicast does not reach is found by asking
+// it directly.
+func TestSearchAsksHostsDirectly(t *testing.T) {
+	device, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = device.Close() }()
+	go func() {
+		buffer := make([]byte, 2048)
+		for {
+			n, source, err := device.ReadFromUDP(buffer)
+			if err != nil {
+				return
+			}
+			if header(string(buffer[:n]), "ST") == mediaRendererType {
+				_, _ = device.WriteToUDP([]byte("HTTP/1.1 200 OK\r\nLOCATION: http://127.0.0.1:9/direct.xml\r\n\r\n"), source)
+			}
+		}
+	}()
+	locations, err := Search(nil, mediaRendererType, device.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, location := range locations {
+		if location == "http://127.0.0.1:9/direct.xml" {
+			return
+		}
+	}
+	t.Errorf("locations = %v, want the device asked directly", locations)
 }

@@ -203,8 +203,8 @@ android/                      The Android app (Kotlin, android/README.md):
 
 ```bash
 make check                            # full validation gate (fmt+vet+build+test+lint)
-make android-check                    # Android APK, JVM tests, lint (android/README.md)
-make lock                             # rewrite the Gradle lockfiles
+make android-check                    # APK, JVM tests, lint (android/README.md)
+make lock                             # rewrite Gradle lockfiles
 make build                            # multi-arch binaries under bin/
 ./streambox                           # INFO+ on stderr
 ./streambox --debug                   # DEBUG+ on stderr
@@ -227,8 +227,7 @@ are not logged. A client that sends four root `BrowseMetadata` requests
 within 10 s without browsing children logs a WARN at any level: that is how
 a TV behaves when it cannot parse the Browse reply.
 
-Smoke test: from another host on the same LAN, `curl http://<host>:8080/ui`
-and verify the directory listing renders.
+Smoke test: from another host, `curl http://<host>:8080/ui` lists the videos.
 
 ---
 
@@ -279,8 +278,7 @@ files themselves, not state files.
 - **Playback integration checks.** `go test -tags integration ./internal/server`
   requires FFmpeg/ffprobe and generates synthetic videos to check JPEG frames,
   codec copying, audio conversion, seeking, 1080p scaling, hardware fallback,
-  HTTP streaming, and cleanup. Normal `make check` tests use isolated fixtures
-  and do not require FFmpeg.
+  HTTP streaming, and cleanup. `make check` does not require FFmpeg.
 
 - **On-demand thumbnails.** If FFmpeg is on PATH, `/thumbnails/<id>` extracts
   a frame at five seconds (falling back to the start for short clips) as a
@@ -330,7 +328,7 @@ files themselves, not state files.
   also continue at the regular 10 s cadence, so a TV that wakes within
   ~10 s of the alive burst still picks up the new device.
 - **fsnotify with 2 s debounce.** Bulk file operations fire many events;
-  rescanning per event would thrash. The debounce coalesces bursts.
+  one rescan covers a burst.
 - **All physical IPv4 interfaces for SSDP.** Virtual interfaces (docker,
   veth, virbr, tun/tap) are filtered — they cause spurious NOTIFY traffic and
   occasional TV duplicate-device bugs.
@@ -340,8 +338,7 @@ files themselves, not state files.
   re-Browse it. Setting `recent_buckets = N` creates `Recent 1`, `Recent 2`,
   …, each a distinct container ID — navigating to an unvisited bucket forces
   a fresh fetch.
-- **Manual "Regenerate UUID" button.** Same flow as auto-regen; kept as an
-  emergency lever for stuck clients.
+- **Manual "Regenerate UUID" button.** Auto-regen by hand, for stuck clients.
 - **Play on TV (DMC).** `renderer.API` is mounted at `/ui/tv` and is
   viewer-allowed. The media URL handed to a TV uses the local address the
   routing table picks for the TV's host and `cfg.Port`; the metadata is the
@@ -455,9 +452,10 @@ files themselves, not state files.
   `X-StreamBox-Pair` (a page on another site cannot send it without a CORS
   preflight, which the server never answers) and names the server by IP
   (a name could be DNS rebinding). Such a device could delete files anyway.
-  `streambox relay pair` and the app's pairing screen find servers with
-  an SSDP search for MediaServers made by StreamBox, skipping names with
-  " (via ", which are relays.
+  `streambox relay pair` and the app's pairing screen search by SSDP for
+  MediaServers made by StreamBox, skipping relays (" (via "). They also
+  ask each address of the /24, as multicast may not reach the server,
+  which therefore rejoins its group every 2 minutes (`joinGroup`).
 
 ---
 

@@ -7,6 +7,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import io.github.jsnjack.streambox.core.SharedNetwork
+import io.github.jsnjack.streambox.core.neighbours
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -24,6 +25,8 @@ data class LocalNetwork(
     val gateway: String,
 ) {
     val shared: SharedNetwork? get() = NetworkInterface.getByName(interfaceName)?.let { SharedNetwork(it, address, prefixLength) }
+    /** The other addresses on this network, for a search that asks each directly. */
+    val neighbours: List<InetAddress> get() = neighbours(address, prefixLength)
     val cidr: String get() = cidrOf(address, prefixLength)
 
     /** Whether [other] is the same Wi-Fi with the same address: sharing goes on. */

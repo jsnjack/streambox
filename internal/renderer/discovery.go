@@ -246,8 +246,10 @@ func (f *Finder) locations() ([]string, error) {
 // Search sends an SSDP M-SEARCH for target, such as
 // urn:schemas-upnp-org:device:MediaServer:1, on each interface (or the
 // default one when there are none), and returns the description URLs
-// (LOCATION) of the devices that answer within searchWait.
-func Search(interfaces []*net.Interface, target string) ([]string, error) {
+// (LOCATION) of the devices that answer within searchWait. It also asks each
+// of hosts directly: a device that the network's multicast does not reach
+// still answers a direct question.
+func Search(interfaces []*net.Interface, target string, hosts ...*net.UDPAddr) ([]string, error) {
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
 	if err != nil {
 		return nil, fmt.Errorf("open search socket: %w", err)
@@ -260,7 +262,21 @@ func Search(interfaces []*net.Interface, target string) ([]string, error) {
 	}
 	request := []byte("M-SEARCH * HTTP/1.1\r\nHOST: " + ssdpAddr + "\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: " +
 		target + "\r\nUSER-AGENT: Linux/1.0 UPnP/1.1 StreamBox/1.0\r\n\r\n")
+	// Questions to addresses nobody has wait in the buffer until the kernel
+	// gives up on them; a full one would hold up the rest.
+	_ = conn.SetWriteBuffer(1 << 20)
 	send := func() {
+		defer func() {
+			for _, host := range hosts {
+				// Only a multicast search has an MX: it spreads out the answers.
+				direct := "M-SEARCH * HTTP/1.1\r\nHOST: " + host.String() + "\r\nMAN: \"ssdp:discover\"\r\nST: " +
+					target + "\r\nUSER-AGENT: Linux/1.0 UPnP/1.1 StreamBox/1.0\r\n\r\n"
+				_ = conn.SetWriteDeadline(time.Now().Add(searchWait))
+				if _, err := conn.WriteToUDP([]byte(direct), host); err != nil {
+					slog.Debug("send direct SSDP search", "host", host, "err", err)
+				}
+			}
+		}()
 		if len(interfaces) == 0 {
 			_, _ = conn.WriteToUDP(request, destination)
 			return

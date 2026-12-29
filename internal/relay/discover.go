@@ -2,11 +2,13 @@ package relay
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -37,7 +39,8 @@ var errNotServer = errors.New("not a streambox server")
 // that pairing at home needs no address. Relays answer too, under the
 // server's name with "(via …)", and are left out.
 func FindServers(ctx context.Context, client *http.Client) ([]FoundServer, error) {
-	locations, err := renderer.Search(ssdp.Interfaces(nil), mediaServerType)
+	interfaces := ssdp.Interfaces(nil)
+	locations, err := renderer.Search(interfaces, mediaServerType, neighbours(interfaces)...)
 	if err != nil {
 		return nil, err
 	}
@@ -73,6 +76,44 @@ func FindServers(ctx context.Context, client *http.Client) ([]FoundServer, error
 		return found[i].URL < found[j].URL
 	})
 	return found, nil
+}
+
+// neighbours returns the SSDP address of every other host on the
+// interfaces' IPv4 networks. A network larger than a /24 gives only the
+// /24 around this machine's address.
+func neighbours(interfaces []*net.Interface) []*net.UDPAddr {
+	var hosts []*net.UDPAddr
+	for _, iface := range interfaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			slog.Debug("relay: interface addresses", "iface", iface.Name, "err", err)
+			continue
+		}
+		for _, addr := range addrs {
+			if network, ok := addr.(*net.IPNet); ok {
+				hosts = append(hosts, networkHosts(network)...)
+			}
+		}
+	}
+	return hosts
+}
+
+func networkHosts(network *net.IPNet) []*net.UDPAddr {
+	own := network.IP.To4()
+	ones, bits := network.Mask.Size()
+	if own == nil || bits != 32 {
+		return nil
+	}
+	size := uint32(1) << (32 - max(ones, 24))
+	address := binary.BigEndian.Uint32(own)
+	first := address &^ (size - 1)
+	var hosts []*net.UDPAddr
+	for host := first + 1; host+1 < first+size; host++ {
+		if host != address {
+			hosts = append(hosts, &net.UDPAddr{IP: binary.BigEndian.AppendUint32(nil, host), Port: 1900})
+		}
+	}
+	return hosts
 }
 
 // describeServer reads the device description at location and returns

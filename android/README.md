@@ -154,6 +154,12 @@ page https://jsnjack.github.io/android-apps/.
 The version code is `major * 1,000,000 + minor * 1,000 + patch` of the
 `monova` version, so every release installs over the last one.
 
+### Finding a real server
+
+`SsdpTest` searches this machine's network for the server that
+`STREAMBOX_E2E_FIND=10.0.0.5:8080` names, and prints what multicast alone
+found.
+
 ### The relay against a real server
 
 `InteropTest` pairs with a running `streambox` that has `relay_secret` set,
@@ -177,7 +183,10 @@ one video.
 ## Pairing
 
 At home, the pairing screen sends an SSDP search on the Wi-Fi and lists the
-StreamBox servers that answer (relays, named "… (via …)", are left out).
+StreamBox servers that answer (relays, named "… (via …)", are left out). It
+asks the multicast group and every address of the Wi-Fi's /24, because
+multicast does not always reach the server: a firewall that drops IGMP can make
+the router forget that the server listens.
 **Pair** under one of them pairs without a code: the server trusts a
 device on its admin networks that sends `X-StreamBox-Pair` and names it by
 IP address. Over a VPN that ends on the server, its address alone does the

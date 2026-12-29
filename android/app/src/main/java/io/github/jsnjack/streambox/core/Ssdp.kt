@@ -3,6 +3,7 @@ package io.github.jsnjack.streambox.core
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.MulticastSocket
@@ -158,43 +159,89 @@ class SsdpAnnouncer(
  * returns the description URLs they answer with.
  */
 fun searchRenderers(iface: NetworkInterface?, waitMs: Long = 2500, bind: (DatagramSocket) -> Unit = {}): Set<String> =
-    ssdpSearch("urn:schemas-upnp-org:device:MediaRenderer:1", iface, waitMs, bind)
+    ssdpSearch("urn:schemas-upnp-org:device:MediaRenderer:1", iface, waitMs, bind = bind)
 
 /**
  * Sends an SSDP M-SEARCH for [target] and returns the description URLs
- * (LOCATION) of the devices that answer within [waitMs].
+ * (LOCATION) of the devices that answer within [waitMs]. It asks the
+ * multicast group, and each of [hosts] directly: a server that the
+ * network's multicast does not reach still answers a direct question.
  */
-fun ssdpSearch(target: String, iface: NetworkInterface?, waitMs: Long = 2500, bind: (DatagramSocket) -> Unit = {}): Set<String> {
-    val request = ("M-SEARCH * HTTP/1.1\r\nHOST: $SSDP_HOST:$SSDP_PORT\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n" +
+fun ssdpSearch(
+    target: String,
+    iface: NetworkInterface?,
+    waitMs: Long = 2500,
+    hosts: List<InetAddress> = emptyList(),
+    port: Int = SSDP_PORT,
+    bind: (DatagramSocket) -> Unit = {},
+): Set<String> {
+    fun request(host: String, mx: String) = ("M-SEARCH * HTTP/1.1\r\nHOST: $host:$port\r\nMAN: \"ssdp:discover\"\r\n$mx" +
         "ST: $target\r\nUSER-AGENT: $SERVER\r\n\r\n").toByteArray(Charsets.ISO_8859_1)
+
+    fun packet(bytes: ByteArray, to: InetAddress) = DatagramPacket(bytes, bytes.size, InetSocketAddress(to, port))
+    // Only a multicast search has an MX: it spreads out the answers.
+    val packets = listOf(packet(request(SSDP_HOST, "MX: 2\r\n"), InetAddress.getByName(SSDP_HOST))) +
+        hosts.map { packet(request(it.hostAddress.orEmpty(), ""), it) }
     val locations = LinkedHashSet<String>()
     MulticastSocket(0).use { socket ->
         bind(socket)
         if (iface != null) socket.networkInterface = iface
         socket.timeToLive = 4
-        val to = InetSocketAddress(InetAddress.getByName(SSDP_HOST), SSDP_PORT)
-        // UDP may drop a packet; ask twice.
-        socket.send(DatagramPacket(request, request.size, to))
+        // Questions to addresses nobody has wait in the buffer until Android
+        // gives up on them; a full one would hold up the rest.
+        runCatching { socket.sendBufferSize = 1 shl 20 }
+
+        fun ask() {
+            var failure: IOException? = null
+            val sent = packets.count { packet ->
+                try {
+                    socket.send(packet)
+                    true
+                } catch (e: IOException) {
+                    failure = e
+                    false
+                }
+            }
+            if (sent == 0) failure?.let { throw it }
+        }
         val deadline = System.currentTimeMillis() + waitMs
-        var resent = false
+        ask()
+        // UDP may drop a packet; ask twice.
+        val again = System.currentTimeMillis() + 300
+        var asked = false
         val buffer = ByteArray(4096)
         while (true) {
-            val left = deadline - System.currentTimeMillis()
-            if (left <= 0) break
-            if (!resent && waitMs - left >= 300) {
-                socket.send(DatagramPacket(request, request.size, to))
-                resent = true
+            val now = System.currentTimeMillis()
+            if (now >= deadline) break
+            if (!asked && now >= again) {
+                ask()
+                asked = true
             }
-            socket.soTimeout = minOf(left, if (resent) left else 300).toInt().coerceAtLeast(1)
-            val packet = DatagramPacket(buffer, buffer.size)
+            val until = if (asked) deadline else minOf(again, deadline)
+            socket.soTimeout = (until - System.currentTimeMillis()).toInt().coerceAtLeast(1)
+            val answer = DatagramPacket(buffer, buffer.size)
             try {
-                socket.receive(packet)
+                socket.receive(answer)
             } catch (_: SocketTimeoutException) {
                 continue
             }
-            val location = ssdpHeader(String(packet.data, 0, packet.length, Charsets.ISO_8859_1), "LOCATION")
+            val location = ssdpHeader(String(answer.data, 0, answer.length, Charsets.ISO_8859_1), "LOCATION")
             if (location.startsWith("http://")) locations += location
         }
     }
     return locations
+}
+
+/**
+ * The other addresses on [address]'s network, to ask each directly. A
+ * network larger than a /24 gives only the /24 around [address].
+ */
+fun neighbours(address: Inet4Address, prefixLength: Int): List<InetAddress> {
+    val own = address.address.fold(0) { bits, byte -> (bits shl 8) or (byte.toInt() and 0xff) }
+    val hostBits = 32 - prefixLength.coerceIn(24, 32)
+    if (hostBits < 2) return emptyList()
+    val network = own and (-1 shl hostBits)
+    return (1 until (1 shl hostBits) - 1).map { network or it }.filter { it != own }.map { host ->
+        InetAddress.getByAddress(ByteArray(4) { i -> (host ushr (24 - 8 * i)).toByte() })
+    }
 }
