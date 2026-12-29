@@ -27,6 +27,11 @@ const (
 	// new one not yet heard) and won't talk to us until the next alive. A
 	// 10s cadence keeps that recovery window small without much LAN chatter.
 	ssdpAlivePeriod = 10 * time.Second
+	// ssdpRejoinPeriod is how often the multicast membership is renewed. A
+	// switch or router with IGMP snooping stops passing the group on when no
+	// report has come for about four minutes, and a firewall that drops
+	// IGMP, as firewalld does, hides the router's queries for one.
+	ssdpRejoinPeriod = 2 * time.Minute
 )
 
 type entry struct{ nt, usn string }
@@ -122,20 +127,10 @@ func (s *Server) Start(ctx context.Context) error {
 		slog.Log(ctx, loglevel.LevelTrace, "ssdp: set multicast ttl", "err", err)
 	}
 
-	group := &net.UDPAddr{IP: net.ParseIP(ssdpIP)}
-	joined := 0
-	for _, iface := range s.activeIfaces() {
-		if err := pc.JoinGroup(iface, group); err == nil {
-			joined++
-			slog.Debug("ssdp: joined multicast group", slog.String("iface", iface.Name))
-		} else {
-			slog.Warn("ssdp: JoinGroup failed",
-				slog.String("iface", iface.Name),
-				slog.Any("err", err))
-		}
-	}
-	if joined == 0 {
-		slog.Warn("ssdp: failed to join multicast group on any interface — discovery will not work")
+	joined := make(map[int]bool)
+	s.joinGroup(pc, joined)
+	if len(joined) == 0 {
+		slog.Warn("ssdp: failed to join multicast group on any interface — discovery will not work until one is up")
 	}
 
 	// Initial alive.
@@ -144,11 +139,15 @@ func (s *Server) Start(ctx context.Context) error {
 	go func() {
 		ticker := time.NewTicker(ssdpAlivePeriod)
 		defer ticker.Stop()
+		rejoin := time.NewTicker(ssdpRejoinPeriod)
+		defer rejoin.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				s.notify(conn, false)
 				return
+			case <-rejoin.C:
+				s.joinGroup(pc, joined)
 			case <-s.aliveCh:
 				s.notify(conn, true)
 			case <-ticker.C:
@@ -179,6 +178,29 @@ func (s *Server) Start(ctx context.Context) error {
 			continue
 		}
 		go s.handle(conn, src, msg)
+	}
+}
+
+// joinGroup joins the multicast group on every active interface, so that
+// M-SEARCH requests arrive. joined holds the indexes of the interfaces
+// joined so far: those leave first, because the kernel reports a membership
+// to the network only when it is new. An interface that came up after the
+// start is joined too.
+func (s *Server) joinGroup(pc *ipv4.PacketConn, joined map[int]bool) {
+	group := &net.UDPAddr{IP: net.ParseIP(ssdpIP)}
+	for _, iface := range s.activeIfaces() {
+		if joined[iface.Index] {
+			if err := pc.LeaveGroup(iface, group); err != nil {
+				slog.Debug("ssdp: LeaveGroup failed", slog.String("iface", iface.Name), slog.Any("err", err))
+			}
+			delete(joined, iface.Index)
+		}
+		if err := pc.JoinGroup(iface, group); err != nil {
+			slog.Warn("ssdp: JoinGroup failed", slog.String("iface", iface.Name), slog.Any("err", err))
+			continue
+		}
+		joined[iface.Index] = true
+		slog.Debug("ssdp: joined multicast group", slog.String("iface", iface.Name))
 	}
 }
 

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 const rendererType = "urn:schemas-upnp-org:device:MediaRenderer:1"
@@ -127,5 +129,31 @@ func TestSameType(t *testing.T) {
 		if got := sameType(test.st, test.target); got != test.want {
 			t.Errorf("sameType(%q, %q) = %v, want %v", test.st, test.target, got, test.want)
 		}
+	}
+}
+
+// The membership is renewed while the server runs; joining again without
+// leaving first fails, so a second round shows that it left.
+func TestJoinGroupAgain(t *testing.T) {
+	loopback, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skip("no loopback interface:", err)
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	packets := ipv4.NewPacketConn(conn)
+	s := New("uuid-1", "http://127.0.0.1:8080/device.xml", loopback)
+	joined := make(map[int]bool)
+	for round := 1; round <= 2; round++ {
+		s.joinGroup(packets, joined)
+		if !joined[loopback.Index] {
+			t.Fatalf("round %d: not joined", round)
+		}
+	}
+	if err := packets.JoinGroup(loopback, &net.UDPAddr{IP: net.ParseIP(ssdpIP)}); err == nil {
+		t.Error("the socket was not a member after the second round")
 	}
 }
