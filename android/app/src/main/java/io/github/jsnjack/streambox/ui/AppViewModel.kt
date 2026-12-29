@@ -12,6 +12,7 @@ import io.github.jsnjack.streambox.core.FoundServer
 import io.github.jsnjack.streambox.core.HttpClient
 import io.github.jsnjack.streambox.core.LibraryList
 import io.github.jsnjack.streambox.core.LibraryVideo
+import io.github.jsnjack.streambox.core.Log
 import io.github.jsnjack.streambox.core.MEDIA_SERVER
 import io.github.jsnjack.streambox.core.NotPairedException
 import io.github.jsnjack.streambox.core.Pairing
@@ -65,6 +66,13 @@ data class ServerCheck(
     enum class State { UNKNOWN, CHECKING, OK, DOWN, NOT_PAIRED }
 }
 
+/** Why a search for servers could not run, and what to do about it. */
+enum class SearchProblem(val title: Int, val advice: Int) {
+    NO_WIFI(R.string.pair_no_wifi, R.string.pair_no_wifi_advice),
+    NO_PERMISSION(R.string.pair_no_permission, R.string.pair_no_permission_advice),
+    FAILED(R.string.pair_search_failed, R.string.pair_search_failed_advice),
+}
+
 data class PairUi(
     val visible: Boolean = false,
     val server: String = "",
@@ -76,6 +84,9 @@ data class PairUi(
     val found: List<FoundServer> = emptyList(),
     val searching: Boolean = false,
     val searched: Boolean = false,
+    /** The network searched, such as 192.168.1.0/24. */
+    val network: String = "",
+    val problem: SearchProblem? = null,
 )
 
 data class LibraryUi(
@@ -170,20 +181,39 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun editPairing(change: (PairUi) -> PairUi) = pair.update { change(it).copy(error = null) }
 
-    /** Looks for StreamBox servers on this Wi-Fi, so that pairing at home needs no address or code. */
+    /**
+     * Looks for StreamBox servers on this Wi-Fi, so that pairing at home
+     * needs no address or code. It asks every address on the Wi-Fi as well
+     * as the multicast group, which some routers and servers' firewalls
+     * keep from the server.
+     */
     fun searchServers() {
         if (pair.value.searching) return
-        pair.update { it.copy(searching = true) }
+        pair.update { it.copy(searching = true, found = emptyList(), problem = null) }
         viewModelScope.launch(Dispatchers.IO) {
             val local = networks.snapshot().local
-            val found = runCatching {
+            if (local == null) {
+                pair.update { it.copy(searching = false, searched = true, network = "", problem = SearchProblem.NO_WIFI) }
+                return@launch
+            }
+            pair.update { it.copy(network = local.cidr) }
+            val search = runCatching {
                 findServers(client) {
-                    ssdpSearch(MEDIA_SERVER, local?.shared?.iface, hosts = local?.neighbours.orEmpty()) { socket -> local?.network?.bindSocket(socket) }
+                    ssdpSearch(MEDIA_SERVER, local.shared?.iface, hosts = local.neighbours) { socket -> local.network.bindSocket(socket) }
                 }
-            }.getOrDefault(emptyList())
-            pair.update { it.copy(searching = false, searched = true, found = found) }
+            }
+            search.onFailure { Log.warn("search for servers on ${local.cidr}: $it") }
+            pair.update {
+                it.copy(
+                    searching = false, searched = true, found = search.getOrDefault(emptyList()),
+                    problem = if (search.isFailure) SearchProblem.FAILED else null,
+                )
+            }
         }
     }
+
+    /** The user kept the app from talking to devices on the local network. */
+    fun searchDenied() = pair.update { it.copy(searched = true, problem = SearchProblem.NO_PERMISSION) }
 
     /** Pairs with a server found on this Wi-Fi, which needs no code. */
     fun pairWith(server: FoundServer) {

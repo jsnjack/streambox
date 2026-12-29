@@ -5,10 +5,27 @@ import android.os.Build
 import android.app.Activity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -21,11 +38,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -36,7 +55,7 @@ import io.github.jsnjack.streambox.platform.Mode
 import io.github.jsnjack.streambox.platform.Sharing
 import io.github.jsnjack.streambox.platform.notificationsAllowed
 
-private enum class Tab(val label: Int, val icon: Int) {
+internal enum class Tab(val label: Int, val icon: Int) {
     SHARE(R.string.tab_share, R.drawable.ic_cast),
     LIBRARY(R.string.tab_library, R.drawable.ic_library),
     TAKE(R.string.tab_take, R.drawable.ic_download),
@@ -101,29 +120,73 @@ fun StreamBoxApp(model: AppViewModel) {
     }
 
     val paired = settings.pairing != null
-    Scaffold(
-        snackbarHost = { SnackbarHost(snackbar) },
-        bottomBar = {
-            if (paired && !pair.visible && !fullscreen) {
-                NavigationBar {
-                    for (item in Tab.entries) {
-                        NavigationBarItem(
-                            selected = tab == item,
-                            onClick = { tab = item },
-                            icon = { Icon(painterResource(item.icon), contentDescription = null) },
-                            label = { Text(stringResource(item.label)) },
-                        )
+    val tabs = paired && !pair.visible && !fullscreen
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // A tablet in landscape has its tabs at the side, where they take no height.
+        val wide = maxWidth > maxHeight && maxWidth >= 720.dp
+        Scaffold(
+            contentWindowInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout),
+            snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = { if (tabs && !wide) TabBar(tab) { tab = it } },
+        ) { padding ->
+            val modifier = if (fullscreen) Modifier else Modifier.padding(padding).consumeWindowInsets(padding).imePadding()
+            Row(modifier.fillMaxSize()) {
+                if (tabs && wide) TabRail(tab) { tab = it }
+                Box(Modifier.weight(1f)) {
+                    when {
+                        !paired || pair.visible -> PairScreen(model, pair, canCancel = paired)
+                        tab == Tab.SHARE -> ShareScreen(model, onShare = ::share)
+                        tab == Tab.LIBRARY -> LibraryScreen(model, web)
+                        else -> TakeScreen(model)
                     }
                 }
             }
-        },
-    ) { padding ->
-        val modifier = if (fullscreen) Modifier else Modifier.padding(padding)
-        when {
-            !paired || pair.visible -> PairScreen(model, pair, canCancel = paired, modifier = modifier)
-            tab == Tab.SHARE -> ShareScreen(model, onShare = ::share, modifier = modifier)
-            tab == Tab.LIBRARY -> LibraryScreen(model, web, modifier = modifier)
-            else -> TakeScreen(model, modifier = modifier)
+        }
+    }
+}
+
+/** The tabs under the page, on a phone or a tablet held upright. */
+@Composable
+internal fun TabBar(selected: Tab, onSelect: (Tab) -> Unit) {
+    val c = AppTheme.colors
+    NavigationBar(containerColor = c.card) {
+        for (item in Tab.entries) {
+            NavigationBarItem(
+                selected = selected == item,
+                onClick = { onSelect(item) },
+                icon = { Icon(painterResource(item.icon), contentDescription = null) },
+                label = { Text(stringResource(item.label)) },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = c.link, selectedTextColor = c.link, indicatorColor = c.blueTint,
+                    unselectedIconColor = c.muted, unselectedTextColor = c.muted,
+                ),
+            )
+        }
+    }
+}
+
+/** The tabs beside the page, on a tablet in landscape. */
+@Composable
+internal fun TabRail(selected: Tab, onSelect: (Tab) -> Unit) {
+    val c = AppTheme.colors
+    NavigationRail(containerColor = c.card, windowInsets = WindowInsets(0)) {
+        Column(
+            Modifier.fillMaxHeight().padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            for (item in Tab.entries) {
+                NavigationRailItem(
+                    selected = selected == item,
+                    onClick = { onSelect(item) },
+                    icon = { Icon(painterResource(item.icon), contentDescription = null) },
+                    label = { Text(stringResource(item.label)) },
+                    colors = NavigationRailItemDefaults.colors(
+                        selectedIconColor = c.link, selectedTextColor = c.link, indicatorColor = c.blueTint,
+                        unselectedIconColor = c.muted, unselectedTextColor = c.muted,
+                    ),
+                )
+            }
         }
     }
 }

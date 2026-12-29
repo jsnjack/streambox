@@ -204,6 +204,7 @@ android/                      The Android app (Kotlin, android/README.md):
 ```bash
 make check                            # full validation gate (fmt+vet+build+test+lint)
 make android-check                    # APK, JVM tests, lint (android/README.md)
+make screenshots                      # app screens in bin/screenshots
 make lock                             # rewrite Gradle lockfiles
 make build                            # multi-arch binaries under bin/
 ./streambox                           # INFO+ on stderr
@@ -432,7 +433,7 @@ files themselves, not state files.
   output time to the same share of the file. The relay's cache asks with
   `quality=original`, because it keeps the original.
 - **Android app: the same relay in Kotlin, not the Go binary.** Native
-  code keeps the APK small (2.6 MB) and lets the core use Android's
+  code keeps the APK small (3.2 MB) and lets the core use Android's
   networks directly. Change the protocol in both: `internal/relay` and
   `android/.../core`, whose JVM tests and the opt-in `InteropTest` (a
   real server) cover it. The core has its own HTTP/1.1 client and server

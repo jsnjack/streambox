@@ -133,6 +133,17 @@ echo "sdk.dir=$HOME/Android/Sdk" > android/local.properties
 make apk
 ```
 
+## Design
+
+The screens follow DeskLink's design (`docs/design.md` in jsnjack/desklink):
+a big Montserrat title with the state under it, flat 18 dp cards of rows on
+GNOME's warm greys, one blue main action, and a dot beside words for every
+status. `ui/Theme.kt` holds the colours and type, `ui/PageParts.kt` the parts.
+Each screen is a `…Page` composable that takes only its state and actions, so
+`make screenshots` can render it; the `…Screen` beside it connects the view
+model. A tablet in landscape has its tabs at the side. Library shows the
+server's own web page.
+
 ## Build, test, install
 
 From the repository root:
@@ -141,6 +152,7 @@ From the repository root:
 |---|---|
 | `make apk` | Debug APK at `bin/streambox.apk`, versioned from `monova`. |
 | `make android-check` | The APK, the JVM tests and Android lint. |
+| `make screenshots` | Renders the screens on the JVM, tablet and phone, light and dark, into `bin/screenshots`. |
 | `make lock` | Writes the Gradle lockfiles again after a dependency or toolchain change. |
 | `make install` | `adb install -r bin/streambox.apk` on the connected device. |
 | `make logs` | `adb logcat -s StreamBox`: relay events, TV commands, errors. The pairing token is never logged. |

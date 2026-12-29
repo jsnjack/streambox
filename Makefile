@@ -107,6 +107,15 @@ android-check: apk
 	@$(ANDROID_GRADLE) :app:testDebugUnitTest :app:lintDebug
 	@echo "==> make android-check: all green"
 
+# screenshots renders the app's screens on the JVM (Robolectric and
+# Roborazzi, made-up state, tablet and phone sizes) into bin/screenshots to
+# look at; nothing compares them.
+SCREENSHOTS := $(CURDIR)/bin/screenshots
+screenshots:
+	@rm -rf $(SCREENSHOTS) && mkdir -p $(SCREENSHOTS)
+	@$(ANDROID_GRADLE) :app:testDebugUnitTest -Pscreenshots=$(SCREENSHOTS)
+	@echo "==> screenshots in $(SCREENSHOTS)"
+
 # Writes the Gradle lockfiles again after a dependency or toolchain change.
 # The dependency report covers configurations no build step resolves, and
 # the build steps of android-check and release-apk cover the ones only a task
@@ -188,4 +197,4 @@ publish-apk: release-preflight release-apk
 clean:
 	rm -rf bin/ $(BINARY) android/app/build android/build
 
-.PHONY: lock version build release test vet fmt lint check agents-size standards clean apk android-check release-apk install logs release-preflight publish-apk
+.PHONY: lock version build release test vet fmt lint check agents-size standards clean apk android-check screenshots release-apk install logs release-preflight publish-apk
